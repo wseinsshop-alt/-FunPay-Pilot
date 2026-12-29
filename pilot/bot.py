@@ -6,7 +6,8 @@ from zoneinfo import ZoneInfo
 from . import __version__
 from .store import PLUGINS, NOTICE
 from .workflows import Engine
-from .adapter import monitor
+from .adapter import monitor, save_key
+from . import updater
 from .telegram import TelegramError
 
 LOG=logging.getLogger('pilot')
@@ -65,9 +66,13 @@ def render(s, page):
     if page=='sleep':
         return SLEEP+'\n'+SEP+'\nСтатус: '+state(s.get('sleep',False))+'\nРасписание: '+str(s.get('sleep_schedule','не настроено'))+'\nЛокальные напоминания приостанавливаются; лоты не изменяются.',[[('☀️ Выключить сейчас','danger') if s.get('sleep',False) else ('🌙 Включить сейчас','success')],[nav('🕒 Расписание')]]+tail
     if page=='reset': return '🗑 Сброс\n'+SEP+'\nСброс статистики сохраняет настройки. Заводской сброс удаляет локальные данные. Полная отвязка выполняется только на VPS.',[[('📊 Сброс статистики','danger')],[('♻️ Заводской сброс','danger')],[('🚫 Полная отвязка','danger')]]+tail
-    if page=='gold': return GOLD+'\n'+SEP+'\n'+status+'\n'+str(live.get('reason','Ключ настраивается локально на VPS.'))+'\nНе отправляйте ключ или cookie в чат.',tail
+    if page=='gold': return GOLD+'\n'+SEP+'\n'+status+'\n'+str(live.get('reason','Ключ не настроен.'))+'\nБезопаснее вводить ключ на VPS. Чаты ботов не имеют сквозного шифрования.',[[nav('🔑 Заменить ключ')],[('🚫 Отключить ключ','danger')]]+tail
     if page=='branding': return '🎨 Оформление\nНедоступно до подтверждённого подключения и прав на изображение.',[[nav(GOLD)]]+tail
-    if page=='update': return '🔄 Обновление\nТекущая версия: '+__version__+'\nЕдиная версия в main. Установка обновления на VPS: инструкция в README.',tail
+    if page=='update':
+        remote=s.get('remote_version','не проверено')
+        available=remote!='не проверено' and updater.update_available(remote)
+        text='🔄 Обновление\nТекущая версия: '+__version__+'\nВерсия GitHub: '+remote+'\n'+updater.status()
+        return text,([[('⬇️ Обновить сейчас','success')]] if available else [])+[[nav('🔄 Проверить версию')]]+tail
     if page=='tickets':
         return '📋 Мои обращения\nЛокальные задачи (не отправленные обращения):\n'+ ('\n'.join(t['message'][:160] for t in s.tasks() if t['plugin']=='support') or 'Нет задач.')+'\nhttps://funpay.com/support/ticket',tail
     if page=='history': return '📋 История выводов\nПодтверждённые операции недоступны. Переводы бот не выполняет.',tail
@@ -80,7 +85,7 @@ PARENT.update({p:cat for p,(_,cat) in PLUGINS.items()})
 class Bot:
     def __init__(self,store,api,admins):
         self.s=store; self.api=api; self.admins=set(admins); self.engine=Engine(store)
-        self.pages={};self.pending={};self.messages={}
+        self.pages={};self.pending={};self.messages={};self.key_changed=asyncio.Event()
     async def show(self,uid):
         page=self.pages.get(uid,'home');text,rows=render(self.s,page)
         old=self.messages.get(uid)
@@ -93,6 +98,10 @@ class Bot:
         await self.api.send(uid,text,[[nav(BACK)]])
     async def input(self,uid,kind,t):
         s=self.s
+        if kind=='gold_key':
+            save_key(s,t.strip());self.key_changed.set()
+            await self.api.send(uid,'Ключ сохранён в зашифрованном виде. Проверяем подключение.')
+            await self.show(uid);return
         if kind.startswith('template:'):
             if not 1<=len(t)<=1500: raise ValueError('Шаблон: 1–1500 символов')
             s.set(kind.removeprefix('template:'),t)
@@ -142,6 +151,9 @@ class Bot:
             await self.show(uid);return
         if uid in self.pending:
             kind,until=self.pending.pop(uid)
+            if kind=='gold_key':
+                try:await self.api.call('deleteMessage',chat_id=uid,message_id=m['message_id'])
+                except (TelegramError,KeyError):await self.api.send(uid,'Не удалось удалить сообщение. Удалите его вручную; это не гарантирует уничтожения копий.')
             if time.monotonic()>until:await self.api.send(uid,'Время ввода истекло.');await self.show(uid);return
             try:await self.input(uid,kind,t)
             except (ValueError,InvalidOperation,sqlite3.Error):await self.api.send(uid,'Некорректный ввод или конфликт данных. Повторите действие.');await self.show(uid)
@@ -151,7 +163,19 @@ class Bot:
         pages={MENU:'plugins',SETTINGS:'settings',ACCOUNT:'account',SALES:'sales',GOLD:'gold','🎨 Оформление':'branding','🔄 Обновление':'update','🔔 Уведомления':'notices',SLEEP:'sleep','🗑 Сброс':'reset',STOCK:'stocks',BIND:'bindings','📝 Настроить ответы':'review_templates','💳 Способы вывода':'methods','📋 Мои обращения':'tickets','📋 История выводов':'history','📋 Резервы':'reserves','📋 Мои склады':'stocks'}
         pages.update({n:p for p,(n,_) in PLUGINS.items()})
         prompts={'➕ Создать склад':('warehouse','Введите название склада (до 60 символов).'),'✏️ Переименовать склад':('rename','Введите ID склада и новое название.'),'🗑 Удалить склад':('delete_warehouse','Для удаления склада без резервов введите УДАЛИТЬ ID.'),'➕ Добавить привязку':('bind','Введите ID лота и ID склада через пробел.'),'✏️ Изменить привязку':('bind','Введите ID лота и новый ID склада.'),'🗑 Удалить привязку':('unbind','Введите ID лота.'),'🕒 Интервал поднятия':('raise_interval','Интервал локального напоминания, минут.'),'🕒 Настроить интервал':('reminder_interval','Введите интервал в минутах.'),'🕒 Время ожидания':('support_interval','Введите время ожидания в минутах.'),'📝 Шаблон выдачи':('template:delivery_template','Введите шаблон (не отправляйте реальные коды).'),'📝 Шаблон напоминания':('template:reminder_template','Введите шаблон напоминания.'),'🟢 Положительные':('template:review:positive','Введите текст.'),'🟡 Нейтральные':('template:review:neutral','Введите текст.'),'🔴 Отрицательные':('template:review:negative','Введите текст.'),'💰 Минимальная сумма':('threshold','Введите порог и валюту, например 500.00 RUB.'),'🕒 Расписание':('schedule','МСК. Начало конец дни: 23:00 07:00 1,2,3,4,5,6,7'),'📊 Сброс статистики':('reset_stats','Введите СБРОС для подтверждения.'),'♻️ Заводской сброс':('factory','Локальные данные будут удалены. Введите УДАЛИТЬ ЛОКАЛЬНЫЕ ДАННЫЕ.')}
-        if t in pages:self.pages[uid]=pages[t]
+        if t in ('🔄 Обновление','🔄 Проверить версию'):
+            self.pages[uid]='update'
+            try:self.s.set('remote_version',await asyncio.to_thread(updater.latest_version))
+            except (OSError,ValueError):
+                self.s.set('remote_version','не проверено');await self.api.send(uid,'GitHub недоступен. Повторите проверку позже.')
+        elif t=='⬇️ Обновить сейчас' and page=='update':
+            if updater.request_update():await self.api.send(uid,'Запрос принят. Установка, тесты и перезапуск выполняются службой VPS. Результат — в меню обновления.')
+            else:await self.api.send(uid,'Запрос уже ожидает обработки.')
+        elif t=='🔑 Заменить ключ' and page=='gold':
+            await self.prompt(uid,'gold_key','Вводите только новый ключ своего аккаунта. Telegram-боты не имеют сквозного шифрования; безопаснее вводить через VPS. Сообщение будет удалено по возможности. Назад — отмена.');return
+        elif t=='🚫 Отключить ключ' and page=='gold':
+            self.s.set('funpay_key_cipher','');self.s.set('funpay_live',{'connected':False,'reason':'Ключ отключён.'});self.key_changed.set()
+        elif t in pages:self.pages[uid]=pages[t]
         elif t in (ON,OFF) and page in PLUGINS:self.s.toggle(page)
         elif t in METHODS:self.s.set('payout_method',t)
         elif t in NOTICE:self.s.set('notice:'+t,not self.s.get('notice:'+t,True))
@@ -166,7 +190,7 @@ class Bot:
         if webhook.get('url'):raise RuntimeError('Webhook уже настроен; не удалён')
         LOG.info('Telegram подключён: @%s',info.get('username',''))
         offset=self.s.get('telegram_offset',None)
-        watch=asyncio.create_task(monitor(self.s,self.api,self.admins,stop))
+        watch=asyncio.create_task(monitor(self.s,self.api,self.admins,stop,self.key_changed))
         try:
             await self._poll(stop,offset)
         finally:
