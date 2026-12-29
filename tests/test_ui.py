@@ -493,3 +493,46 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot(Store(self.s.path, self.s.key), self.api, {1, 2})
         await self.bot.notify(asyncio.Event())
         self.assertEqual([msg[0] for msg in self.api.sent], [2])
+
+    async def test_support_notice_to_admins_only_once_and_no_buyer_draft(self):
+        for plugin in ("support", "reminder"):
+            self.s.toggle(plugin)
+            self.s.set(plugin + "_interval", 1)
+        self.s.set("reminder_template", "Подтвердите получение")
+        self.s.put_event("delivered-alert", "delivered", {"order_id": "LOCAL1"})
+        self.bot.engine.tick(int(time.time()) + 61)
+        with patch("pilot.workflows.time.time", return_value=time.time() + 62):
+            await self.bot.notify(asyncio.Event())
+            await self.bot.notify(asyncio.Event())
+        alerts = [msg for msg in self.api.sent if "#LOCAL1" in msg[1]]
+        self.assertEqual([msg[0] for msg in alerts], [1, 2])
+        self.assertTrue(all("Требуется внимание администратора" in msg[1] for msg in alerts))
+        self.assertFalse(any("Подтвердите получение" in msg[1] for msg in self.api.sent))
+
+    async def test_menu_is_rendered_while_button_deletion_is_pending(self):
+        await self.go("/start")
+        original = self.api.call
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+        update = self.update(v.SETTINGS)
+        input_id = update["message"]["message_id"]
+
+        async def call(method, **kwargs):
+            if method == "deleteMessage" and kwargs["message_id"] == input_id:
+                blocked.set()
+                await release.wait()
+            return await original(method, **kwargs)
+
+        with patch.object(self.api, "call", side_effect=call):
+            task = asyncio.create_task(self.bot.handle(update))
+            try:
+                await asyncio.wait_for(blocked.wait(), timeout=1)
+                for _ in range(20):
+                    if v.GOLD in self.choices():
+                        break
+                    await asyncio.sleep(0)
+                self.assertIn(v.GOLD, self.choices())
+            finally:
+                release.set()
+                await task
+        self.assertIn((1, input_id), self.api.deleted)
