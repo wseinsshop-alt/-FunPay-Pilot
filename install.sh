@@ -4,6 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 [[ -f pilot/__main__.py && -f deploy/funpay-pilot.service ]] || { echo 'Неполный исходный код'; exit 1; }
 command -v systemctl >/dev/null
+command -v git >/dev/null || { apt-get update; apt-get install -y --no-install-recommends git; }
 if systemctl is-active --quiet funpay-pulse.service; then echo 'Сначала остановите старую службу funpay-pulse; она не изменена.'; exit 1; fi
 command -v python3 >/dev/null && python3 -c 'import cryptography' 2>/dev/null || { apt-get update; apt-get install -y --no-install-recommends python3 python3-cryptography; }
 getent passwd funpay-pilot >/dev/null || useradd --system --user-group --home-dir /var/lib/funpay-pilot --shell /usr/sbin/nologin funpay-pilot
@@ -54,7 +55,11 @@ fi
 (cd "$release" && runuser -u funpay-pilot -- env PILOT_DATA=/var/lib/funpay-pilot python3 -m pilot check)
 install -m 0644 deploy/funpay-pilot.service /etc/systemd/system/funpay-pilot.service
 ln -sfn "$release" /opt/funpay-pilot/current
+install -m 0755 deploy/update.sh /usr/local/sbin/funpay-pilot-update
+install -m 0644 deploy/funpay-pilot-update.service /etc/systemd/system/funpay-pilot-update.service
+install -m 0644 deploy/funpay-pilot-update.path /etc/systemd/system/funpay-pilot-update.path
 systemctl daemon-reload
+systemctl enable --now funpay-pilot-update.path
 systemctl enable funpay-pilot.service
 if ! systemctl restart funpay-pilot.service || ! (sleep 3; systemctl is-active --quiet funpay-pilot.service); then
   if [[ -n $old && -d $old ]]; then ln -sfn "$old" /opt/funpay-pilot/current; systemctl restart funpay-pilot.service || true; else systemctl stop funpay-pilot.service || true; fi
