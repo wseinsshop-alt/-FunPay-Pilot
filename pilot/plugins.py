@@ -1,5 +1,6 @@
 """Single-process automation. Only a committed claim can precede a remote mutation."""
 
+import os
 import re
 import time
 from datetime import datetime
@@ -12,7 +13,7 @@ from .errors import InputError
 from .funpay import AccessDenied, PilotError, RateLimited, TemporaryError
 from .inventory import valid_order
 from .orders import read_one
-from .permissions import permitted
+from .permissions import FLAGS, permitted
 from .settings import sleeping
 
 PLUGINS = {
@@ -25,16 +26,21 @@ PLUGINS = {
 }
 INTERVALS = {"raise": (120, 10080), "reminder": (60, 43200), "support": (1440, 43200)}
 DEFAULTS = {"raise_interval": 240, "reminder_interval": 1440, "reminder_limit": 1, "support_interval": 2880}
+ORDER_PLUGINS = {"reminder", "delivery", "support", "review"}
 DAILY_LIMITS = {"support": 1, "reminder": 10}
 
 
 def parse_option(name, raw):
     text = raw.strip()
-    if name.endswith("_interval") or name == "reminder_limit":
+    if name in {f"{p}_interval" for p in INTERVALS} or name == "reminder_limit":
         lo, hi = (1, 3) if name == "reminder_limit" else INTERVALS[name.removesuffix("_interval")]
-        if not re.fullmatch(r"[0-9]{1,6}", text) or not lo <= int(text) <= hi:
+        match = re.fullmatch(r"([0-9]{1,6})\s*(мин|м|ч|д|m|h|d)?", text.casefold())
+        if not match or (name == "reminder_limit" and match[2]):
+            raise InputError(f"Введите целое число от {lo} до {hi}.")
+        minutes = int(match[1]) * {"ч": 60, "h": 60, "д": 1440, "d": 1440}.get(match[2], 1)
+        if not lo <= minutes <= hi:
             raise InputError(f"Допустимо целое число от {lo} до {hi}.")
-        return int(text)
+        return minutes
     if name == "payout_threshold":
         m = re.fullmatch(r"([0-9]{1,12}(?:[.,][0-9]{1,2})?)\s*(RUB|USD|EUR|₽|\$|€)", text.upper())
         if not m or Decimal(m[1].replace(",", ".")) <= 0:
@@ -44,11 +50,9 @@ def parse_option(name, raw):
             "amount": m[1].replace(",", "."),
         }
     if name == "balance_lot":
-        if not re.fullmatch(r"[1-9][0-9]{0,14}", text):
-            raise InputError("Введите ID существующего лота, от 1 до 15 цифр.")
-        return text
-    if name == "reminder_template" or re.fullmatch("review:[1-5]", name):
-        if text == "-" and name.startswith("review:"):
+        return "" if text == "-" else lot_number(text)
+    if name in {"reminder_template", "support_template"} or re.fullmatch("review:[1-5]", name):
+        if text == "-":
             return ""
         if (
             not text
@@ -61,9 +65,25 @@ def parse_option(name, raw):
     raise InputError("Неизвестная настройка.")
 
 
+def lot_number(text):
+    m = re.fullmatch(
+        r"(?:#|https://funpay\.com/lots/(?:offer\?id=|offerEdit\?(?:node=[1-9][0-9]{0,12}&)?offer=))?"
+        r"([1-9][0-9]{0,18})",
+        text.strip(),
+    )
+    if not m:
+        raise InputError("Укажите числовой ID лота или ссылку на предложение FunPay.")
+    return m[1]
+
+
 def configure(store, name, value):
     with store.tx():
-        store.pset(name, parse_option(name, value))
+        if store.account() == "0":
+            raise InputError("Сначала подключите FunPay в настройках.")
+        parsed = parse_option(name, value)
+        if store.pget(name) == parsed:
+            return
+        store.pset(name, parsed)
         if name == "payout_threshold":
             store.pset("above_threshold", False)
         if name == "balance_lot":
@@ -71,37 +91,111 @@ def configure(store, name, value):
         store.pset("config_epoch", store.pget("config_epoch", 0) + 1)
 
 
+def message_for(store, plugin, oid, stars=None):
+    """The preview and the actual operation must use the same template."""
+    name = f"review:{stars}" if plugin == "review" else plugin + "_template"
+    template = store.pget(name)
+    if not template:
+        return ""
+    text = fill_template(parse_option(name, template), oid)
+    if plugin == "reminder" and oid not in text:
+        text = f"Заказ #{oid}\n" + text
+    if len(text.encode("utf-16-le")) // 2 > 1500:
+        raise InputError("После подстановки номера текст слишком длинный. Сократите шаблон.")
+    return text
+
+
 def requirements(store, plugin, snap):
+    """Only setup errors prevent opting in. Live availability is checked separately."""
     if not store.configured() or store.account() == "0":
-        return "Сначала подключите свой аккаунт."
+        return "Подключите FunPay в разделе «Настройки → Golden Key»."
     if not permitted(plugin):
-        return "Операция недоступна без отдельного разрешения в конфигурации VPS."
-    if store.pget("denied:" + plugin):
-        return "Площадка отклонила запрос. Проверьте доступ и подключение."
-    if (
-        plugin in {"reminder", "delivery", "support"}
-        and snap.get("_facts")
-        and not any(type(row.get("disputed")) is bool for row in snap["_facts"].values())
-    ):
-        return "FunPay не подтвердил статус спора. Отправка недоступна."
-    if plugin == "payout":
-        target = store.pget("payout_threshold") or {}
-        if not target.get("amount"):
-            return "Укажите порог и валюту."
-        if target.get("currency") not in (snap.get("available_balances") or {}):
-            return "Доступная сумма не подтверждена. Укажите лот для чтения баланса."
+        flag = FLAGS[plugin] if permitted("read") else FLAGS["read"]
+        return f"Отключено на сервере. Проверьте {flag} в bot.env."
+    if plugin == "payout" and not (store.pget("payout_threshold") or {}).get("amount"):
+        return "Нажмите «Порог» и укажите сумму с валютой."
     if plugin == "review" and not any(store.pget(f"review:{v}") for v in range(1, 6)):
-        return "Настройте хотя бы один шаблон."
+        return "Выберите оценку от 1 до 5 и сохраните хотя бы один ответ."
     if plugin == "reminder" and not store.pget("reminder_template"):
-        return "Введите шаблон напоминания."
+        return "Сохраните текст в разделе «Шаблон»."
     if plugin == "delivery" and not store.bindings():
-        return "Привяжите склад к ID лота."
-    if (
-        plugin in {"reminder", "support", "delivery", "review"}
-        and "_facts" not in snap
-        and snap.get("_orders")
-    ):
-        return "Сведения о заказах сейчас недоступны."
+        return "Откройте «Склады», создайте склад, загрузите TXT и привяжите лот."
+    return ""
+
+
+def unresolved(store, kind):
+    """Only explicit manual reconciliation can release an ambiguous action."""
+    with store.tx(False) as c:
+        if kind == "raise":
+            rows = c.execute(
+                """SELECT subject,id FROM operations WHERE account=? AND plugin='raise'
+                   AND state='unknown' ORDER BY id""",
+                (store.account(),),
+            )
+        elif kind == "sleep":
+            rows = c.execute(
+                """SELECT lot,updated FROM sleep_lots WHERE account=? AND state IN ('unknown','conflict')
+                   ORDER BY updated,lot""",
+                (store.account(),),
+            )
+        else:
+            raise InputError("Неизвестный тип проверки.")
+        return dict(rows)
+
+
+def acknowledge(store, kind, subject, expected):
+    with store.tx() as c:
+        if unresolved(store, kind).get(subject) != expected:
+            raise InputError("Состояние уже изменилось. Откройте раздел заново.")
+        now = int(time.time())
+        if kind == "sleep":
+            if current_sleep(store):
+                raise InputError("Сначала выйдите из спящего режима.")
+            lots.record_lot(store, subject, "restored")
+        else:
+            c.execute(
+                "UPDATE operations SET state='retired',updated=? WHERE account=? AND id=?",
+                (now, store.account(), expected),
+            )
+            # Preserve the existing cooldown. No remote request is made on acknowledgement.
+        store.pset("config_epoch", store.pget("config_epoch", 0) + 1)
+
+
+def pause_reason(store, plugin, snap, connected):
+    if store.pget("denied:" + plugin):
+        return "FunPay отклонил запрос. Проверьте доступ и повторно подключите ключ."
+    if store.get("rate_until", 0) > time.time():
+        return "Действует ограничение FunPay. Проверка возобновится автоматически."
+    if not connected or store.get("blocked") == store.snapshot()[0]:
+        return "Проверьте подключение в разделе «Настройки → Golden Key»."
+    if plugin == "raise":
+        if current_sleep(store):
+            return "Поднятие возобновится после выхода из спящего режима."
+        if os.getenv("PILOT_PROFILE_ALLOWED", "1") != "1":
+            return "Чтение профиля отключено на сервере."
+        if "_lots" not in snap:
+            return "Не удалось получить список предложений. Нажмите «Проверить»."
+        if not snap["_lots"]:
+            return "Пока нет подтверждённых активных лотов."
+        if set(snap["_lots"].values()).issubset(unresolved(store, "raise")):
+            return "Сверьте последнее поднятие на FunPay и отметьте проверку в боте."
+    if plugin in ORDER_PLUGINS:
+        if os.getenv("PILOT_ORDER_DETAILS_ALLOWED", "1") != "1":
+            return "Чтение деталей заказов отключено на сервере."
+        if {"orders", "order_details"}.intersection(snap.get("_blocked_sources", [])):
+            return "FunPay ограничил доступ к заказам. Нажмите «Проверить» после восстановления доступа."
+        if "_orders" not in snap or (snap["_orders"] and not snap.get("_facts")):
+            return "Ожидаю подтверждённые данные о продажах."
+        if plugin != "review":
+            paid = [oid for oid, state in snap["_orders"].items() if state == "active"]
+            if paid and not any(snap["_facts"].get(oid, {}).get("disputed") is False for oid in paid):
+                return "Пока нет оплаченных заказов с подтверждённым отсутствием спора."
+    if plugin == "delivery" and not any(w["available"] and w["bound"] for w in store.warehouses()):
+        return "На привязанных складах нет товаров. Загрузите TXT."
+    if plugin == "payout":
+        currency = (store.pget("payout_threshold") or {}).get("currency")
+        if currency not in (snap.get("available_balances") or {}):
+            return "Доступная сумма не подтверждена. Укажите лот для баланса и нажмите «Проверить»."
     return ""
 
 
@@ -136,17 +230,28 @@ def options(store, snap, connected):
         for name in (
             "balance_lot",
             "reminder_template",
+            "support_template",
             "payout_threshold",
             *(f"review:{i}" for i in range(1, 6)),
         ):
             settings[name] = store.pget(name)
         enabled = {p: store.enabled(p) for p in PLUGINS}
-        reasons = {p: requirements(store, p, snap) for p in PLUGINS}
-        active = {p for p in PLUGINS if connected and enabled[p] and not reasons[p]}
-        if current_sleep(store):
-            active.discard("raise")
+        setup = {p: requirements(store, p, snap) for p in PLUGINS}
+        reasons = {p: setup[p] or pause_reason(store, p, snap, connected) for p in PLUGINS}
+        active = {p for p in PLUGINS if enabled[p] and not reasons[p]}
+        listed = snap.get("_lots") or {}
+        unknown = unresolved(store, "raise")
+        due = [store.pget("raise_due:" + sec, 0) for sec in set(listed.values()) - unknown.keys()]
         return {
             "enabled": enabled,
+            "unknown_raise": unknown,
+            "unknown_sleep": unresolved(store, "sleep"),
+            "listed": listed,
+            "raise_due": min(due, default=0),
+            "balances": snap.get("available_balances") or {},
+            "sleep_lots": store.pget("sleep_manage", True),
+            "denied_sleep": store.pget("denied:sleep", False),
+            "sleep_override": store.get("sleep_override"),
             "reasons": reasons,
             "active": active,
             "config": settings,
@@ -154,7 +259,9 @@ def options(store, snap, connected):
             "warehouses": store.warehouses(),
             "bindings": store.bindings(),
             "pending_lots": store.pending_lots(),
-            "lot_access": permitted("sleep"),
+            "lot_access": (
+                permitted("sleep") and store.configured() and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
+            ),
         }
 
 
@@ -171,6 +278,7 @@ class Engine:
         self.clock = clock
         self.epoch = store.pget("config_epoch", 0)
         self.sleep = current_sleep(store)
+        self.manage_lots = store.pget("sleep_manage", True)
         client.write_guard = self.allowed
 
     def now(self):
@@ -190,7 +298,16 @@ class Engine:
             ):
                 return False
             if plugin == "sleep":
-                return self.sleep == current_sleep(s)
+                return (
+                    self.sleep == current_sleep(s)
+                    and self.manage_lots == s.pget("sleep_manage", True)
+                    and (not self.sleep or self.manage_lots)
+                    and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
+                )
+            if plugin in ORDER_PLUGINS and os.getenv("PILOT_ORDER_DETAILS_ALLOWED", "1") != "1":
+                return False
+            if plugin == "raise" and os.getenv("PILOT_PROFILE_ALLOWED", "1") != "1":
+                return False
             return s.enabled(plugin) and (plugin != "raise" or not current_sleep(s))
 
     def _daily(self, c, plugin):
@@ -212,6 +329,9 @@ class Engine:
     def _eligible(self, c, plugin, row):
         if not row or not self.allowed(plugin) or not self._daily(c, plugin):
             return None
+        return self._sequence(c, plugin, row)
+
+    def _sequence(self, c, plugin, row):
         oid = row["oid"]
         last = c.execute(
             """SELECT * FROM operations WHERE account=? AND subject=? AND plugin=?
@@ -301,13 +421,10 @@ class Engine:
                 return None
             if plugin == "delivery":
                 text = f"Заказ #{oid}\n" + s._reserve(c, order)
-            elif plugin == "support":
-                text = None
             else:
-                name = "reminder_template" if plugin == "reminder" else f"review:{order.review}"
-                text = fill_template(parse_option(name, s.pget(name, "")), oid)
-                if plugin == "reminder" and oid not in text:
-                    text = f"Заказ #{oid}\n" + text
+                text = message_for(s, plugin, oid, order.review)
+                if not text and plugin != "support":
+                    return None
             now = self.now()
             cursor = c.execute(
                 """INSERT INTO operations(account,plugin,subject,seq,started,state,updated,lot,qty)
@@ -371,7 +488,7 @@ class Engine:
             if plugin == "review":
                 ref = market.reply(self.client, order, text)
             elif plugin == "support":
-                ref = support.send_ticket(self.client, order, delivered, prepared)
+                ref = support.send_ticket(self.client, order, delivered, prepared, note=text)
             else:
                 ref = market.send_message(self.client, order, plugin, text, after)
             if not ref:
@@ -405,7 +522,8 @@ class Engine:
         listed = self.client.listed
         if not isinstance(listed, dict):
             raise PilotError("Не удалось проверить активные лоты.")
-        due = sorted((self.s.pget("raise_due:" + sec, 0), sec) for sec in set(listed.values()))
+        sections = set(listed.values()) - unresolved(self.s, "raise").keys()
+        due = sorted((self.s.pget("raise_due:" + sec, 0), sec) for sec in sections)
         if not due or due[0][0] > self.now():
             return False
         section = due[0][1]
@@ -450,6 +568,10 @@ class Engine:
 
     def candidates(self, plugin):
         with self.s.tx(False) as c:
+            # This read transaction sees one stable snapshot; check the global
+            # guards once here and again inside the final write transaction.
+            if not self.allowed(plugin) or not self._daily(c, plugin):
+                return []
             condition = {
                 "delivery": "fresh=1 AND delivered IS NULL AND state='active'",
                 "review": "new_review=1 AND state='completed'",
@@ -461,7 +583,7 @@ class Engine:
                                 ORDER BY updated DESC,oid""",
                 (self.account,),
             )
-            eligible = [r["oid"] for r in rows if self._eligible(c, plugin, r)]
+            eligible = [r["oid"] for r in rows if self._sequence(c, plugin, r)]
             if not eligible:
                 return []
             start = self.s.pget("rotation:" + plugin, 0) % len(eligible)
@@ -484,12 +606,12 @@ class Engine:
     def run(self):
         snap = self.s.snapshot()[2]
         for plugin in ("sleep", "delivery", "review", "support", "reminder", "raise"):
-            if plugin in {"review", "support", "reminder", "delivery"} and "order_details" in snap.get(
-                "_blocked_sources", []
-            ):
-                continue
             if not self.allowed(plugin) or (
                 plugin == "sleep" and not self.sleep and not self.s.pending_lots()
+            ):
+                continue
+            if plugin != "sleep" and (
+                requirements(self.s, plugin, snap) or pause_reason(self.s, plugin, snap, True)
             ):
                 continue
             try:

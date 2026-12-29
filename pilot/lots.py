@@ -12,6 +12,7 @@ from .market import require, result
 
 
 def profile_lots(html, account):
+    """Called for the authenticated user’s own /users/<id>/ page only."""
     root = Document(html).root
     result = {}
     for group in root.find(cls="offer"):
@@ -22,11 +23,21 @@ def profile_lots(html, account):
         )
         if not section:
             continue
+        # Current seller profiles omit data-user. Only the matching management
+        # link in this group can replace it. A conflicting owner always wins.
+        trade = f"/lots/{section[1]}/trade"
+        managed = any(
+            link.attrs.get("href") in {trade, "https://funpay.com" + trade}
+            for link in group.find(cls="btn-plus", tag="a")
+        )
         for row in group.find(cls="tc-item", tag="a"):
             lot = re.fullmatch(
                 r"(?:https://funpay\.com)?/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", "")
             )
-            if not lot or row.has("warning") or str(account) != row.attrs.get("data-user"):
+            owner = row.attrs.get("data-user")
+            if not lot or row.has("warning") or row.has("disabled"):
+                continue
+            if (owner is None and not managed) or (owner is not None and owner != str(account)):
                 continue
             result[lot[1]] = section[1]
     return result
@@ -62,7 +73,13 @@ def raise_target(client, section, listed):
                 r"(?:https://funpay\.com)?/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", "")
             )
             lot = link[1] if link else None
-        if lot in listed and listed[lot] == section and not row.has("warning"):
+        if (
+            lot in listed
+            and listed[lot] == section
+            and not row.has("warning")
+            and not row.has("disabled")
+            and row.attrs.get("data-user", str(client.account["id"])) == str(client.account["id"])
+        ):
             return game
     return None
 
@@ -72,6 +89,7 @@ class LotForm:
     lot: str
     active: bool
     fields: tuple = field(repr=False)
+    section: str | None = None
 
     def fingerprint(self, *, with_version=True):
         ignore = {"active", "csrf_token"}
@@ -81,10 +99,13 @@ class LotForm:
         return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
-def inspect_lot(client, lot):
+def inspect_lot(client, lot, section=None):
     if not valid_lot(lot):
         raise PilotError("Неверный ID лота.")
-    root = seller_page(client, f"/lots/offerEdit?offer={lot}")
+    if section is not None and not re.fullmatch(r"[1-9][0-9]{0,12}", str(section)):
+        raise PilotError("Неверный ID раздела.")
+    prefix = f"node={section}&" if section else ""
+    root = seller_page(client, f"/lots/offerEdit?{prefix}offer={lot}")
     forms = [
         f
         for f in root.find(tag="form")
@@ -128,6 +149,7 @@ def inspect_lot(client, lot):
     if (
         active is None
         or [v for k, v in fields if k == "offer_id"] != [lot]
+        or (section and known.get("node_id", section) != section)
         or not known.get("csrf_token")
         or not any(known.get(k) for k in ("version", "revision", "updated_at"))
         or any(
@@ -135,7 +157,7 @@ def inspect_lot(client, lot):
         )
     ):
         raise PilotError("Нет проверяемой версии или лот содержит автовыдачу площадки.")
-    return LotForm(lot, active, tuple(fields))
+    return LotForm(lot, active, tuple(fields), section)
 
 
 def set_active(client, before, active):
@@ -146,7 +168,7 @@ def set_active(client, before, active):
     data = result(client._request("/lots/offerSave", fields, permission="sleep"))
     if data.get("errors") or data.get("error"):
         raise PilotError("Изменение не подтверждено.")
-    after = inspect_lot(client, before.lot)
+    after = inspect_lot(client, before.lot, before.section)
     if after.active != active or after.fingerprint(with_version=False) != before.fingerprint(
         with_version=False
     ):
@@ -170,12 +192,19 @@ def sleep_step(store, client, admins, sleeping, listed):
             r["lot"]: r for r in c.execute("SELECT * FROM sleep_lots WHERE account=?", (store.account(),))
         }
     if sleeping:
-        todo = next((lot for lot in listed if lot not in saved or saved[lot]["state"] == "restored"), None)
+        candidates = [lot for lot in listed if lot not in saved or saved[lot]["state"] == "restored"]
     else:
-        todo = next((lot for lot, r in saved.items() if r["state"] == "disabled"), None)
-    if not todo:
+        candidates = [lot for lot, r in saved.items() if r["state"] == "disabled"]
+    if not candidates:
         return False
-    before = inspect_lot(client, todo)
+    # A missing or unversioned form must not starve all other offers.
+    cursor = "sleep_cursor:" + ("pause" if sleeping else "restore")
+    candidates.sort()
+    last = store.pget(cursor, "")
+    todo = next((lot for lot in candidates if lot > last), candidates[0])
+    store.pset(cursor, todo)
+    section = listed[todo] if sleeping else store.pget("sleep_section:" + todo)
+    before = inspect_lot(client, todo, section)
     if sleeping and not before.active:
         return False
     if not sleeping and (before.active or before.fingerprint() != saved[todo]["fingerprint"]):
@@ -187,7 +216,11 @@ def sleep_step(store, client, admins, sleeping, listed):
             admins,
         )
         return True
-    record_lot(store, todo, "disabling" if sleeping else "restoring")
+    require(client, "sleep")
+    with store.tx():
+        if sleeping:
+            store.pset("sleep_section:" + todo, section)
+        record_lot(store, todo, "disabling" if sleeping else "restoring")
     try:
         after = set_active(client, before, not sleeping)
     except Exception:

@@ -6,10 +6,10 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -215,6 +215,53 @@ class Deployment(unittest.TestCase):
         ):
             self.assertIn("error", update_check.check())
 
+    def test_new_config_only_prompts_for_id_and_token(self):
+        from pilot.permissions import FLAGS
+
+        with (
+            patch("builtins.open", mock_open()) as tty,
+            patch("deploy.manager.getpass.getpass", side_effect=["11, 12, 11", "13:" + SECRET]) as prompt,
+        ):
+            values = m.installation_config(self.m.env)
+            self.assertEqual(prompt.call_count, 2)
+            tty().readline.assert_not_called()
+        self.assertEqual(values["PILOT_ADMINS"], "11,12")
+        self.assertEqual(set(m.FEATURES), set(FLAGS.values()))
+        self.assertTrue(all(values[key] == "1" for key in m.FEATURES))
+        self.assertNotIn(SECRET, str(prompt.call_args_list))
+        values.update(PILOT_DELIVERY_ALLOWED="0", PILOT_CHAT_READ_ALLOWED="0")
+        self.m.configure(values)
+        with patch("deploy.manager.getpass.getpass") as prompt:
+            self.assertEqual(m.installation_config(self.m.env)["PILOT_DELIVERY_ALLOWED"], "0")
+            updated = m.installation_config(self.m.env, enable_plugins=True)
+            self.assertEqual(updated["PILOT_DELIVERY_ALLOWED"], "1")
+            self.assertEqual(updated["PILOT_CHAT_READ_ALLOWED"], "0")
+            self.assertEqual(updated["PILOT_TOKEN"], "13:" + SECRET)
+            prompt.assert_not_called()
+
+    def test_install_preview_is_offline_and_unprivileged(self):
+        result = subprocess.run(
+            ["bash", str(SRC / "install.sh"), "--preview"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+        self.assertIn("ДЕМО", result.stdout)
+        self.assertIn("FunPay Pilot", result.stdout)
+        self.assertNotIn("\033", result.stdout)
+        for i in range(1, 6):
+            self.assertEqual(result.stdout.count(f"0{i}/05"), 1)
+        self.assertNotIn("Токен", result.stdout)
+        bad = subprocess.run(["bash", str(SRC / "install.sh"), "--wrong"], capture_output=True)
+        self.assertEqual(bad.returncode, 2)
+
+    def test_verifies_actual_test_count(self):
+        self.assertEqual(m.verified_tests(b"debug\nRan 88 tests in 0.402s\n\nOK\n"), 88)
+        for report in (b"", b"Ran 0 tests in 0.000s\nOK", b"Ran 1 test in 1.0s\nRan 2 tests in 2.0s\n"):
+            with self.assertRaises(m.Failure):
+                m.verified_tests(report)
+
     def test_install_scripts(self):
         for name in ("install.sh", "uninstall.sh"):
             subprocess.run(["bash", "-n", str(SRC / name)], check=True)
@@ -235,7 +282,7 @@ class Database(unittest.TestCase):
         self.key = Fernet.generate_key()
 
     def test_07_migration_idempotent(self):
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             c.execute("CREATE TABLE vault(id INTEGER PRIMARY KEY,revision INTEGER,secret BLOB,snapshot TEXT)")
             c.execute(
                 "INSERT INTO vault VALUES(1,4,?,?)", (Fernet(self.key).encrypt(SECRET.encode()), '{"id":42}')
@@ -260,7 +307,7 @@ class Database(unittest.TestCase):
             "notice:11:confirmed": False,
             "telegram_offset": 21,
         }
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             c.executescript("""PRAGMA user_version=1;
                 CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
                 CREATE TABLE warehouses(id INTEGER PRIMARY KEY, name TEXT);
@@ -284,7 +331,7 @@ class Database(unittest.TestCase):
         s.check()
 
     def test_newer_schema_is_untouched(self):
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             c.execute("PRAGMA user_version=700")
         before = self.path.read_bytes()
         with self.assertRaises(InputError):

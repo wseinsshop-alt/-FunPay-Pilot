@@ -1,5 +1,6 @@
 """ReplyKeyboard views for the integrated plugins. No inventory values leave the vault."""
 
+import time
 from datetime import datetime
 from html import escape
 
@@ -16,6 +17,10 @@ BIND, UNBIND = "🔗 Привязать лот", "⛓ Отвязать лот"
 HISTORY, RESOLVE = "🗂 История", "🔍 Сверить выдачу"
 DELIVERED, RETIRE = "✅ Выдано вручную", "⛔ Списать резерв"
 PREVIOUS, NEXT = "⬅️ Ранее", "Далее ➡️"
+CHECK, STOP_ALL = "🔍 Проверить", "⏹ Выключить плагины"
+MY_LOTS = "📋 Мои лоты"
+CHECK_RAISE, CHECK_SLEEP = "🔍 Сверить поднятие", "🔍 Сверить лот"
+PREVIEW = "👁 Пример"
 STARS = {f"{i} ⭐": f"review:{i}" for i in range(1, 6)}
 PAGE_SIZE = 6
 STATES = {
@@ -30,10 +35,18 @@ DESCRIPTIONS = {
     "raise": "Только собственные активные лоты. Срок ожидания площадки имеет приоритет. Во сне поднятие приостанавливается.",
     "review": "Ответ по оценке на новый отзыв покупателя. Уже опубликованные ответы сохраняются.",
     "reminder": "Пишет покупателю в чат заказа после подтверждённой выдачи. При споре, отмене или завершении отправка блокируется.",
-    "support": "Обращение в поддержку по выданному и оплаченному заказу. Не более одного на заказ и одного в сутки.",
-    "payout": "Оповещение при достижении порога доступной суммы. Реквизиты и переводы не используются.",
+    "support": "Пишет в поддержку, если выданный заказ остаётся открытым. Одно обращение на заказ, не более одного в сутки.",
+    "payout": "Уведомляет один раз при достижении порога. Вывод подтверждаете самостоятельно в разделе «Финансы» на FunPay.",
     "delivery": "Новые оплаченные заказы с проверенным лотом, покупателем и количеством. Неясная отправка останавливает повторную выдачу.",
 }
+
+
+def indicator(page, opts):
+    if page in opts.get("active", set()):
+        return "🟢 Работает"
+    if opts.get("enabled", {}).get(page):
+        return "🌙 На паузе" if page == "raise" and opts.get("sleep") else "🟠 На паузе"
+    return "🔴 Выключен"
 
 
 def plugin(page, opts):
@@ -41,34 +54,46 @@ def plugin(page, opts):
 
     cfg = {**DEFAULTS, **opts.get("config", {})}
     enabled = opts.get("enabled", {}).get(page)
-    active = page in opts.get("active", set())
     reason = opts.get("reasons", {}).get(page)
-    status = "🟢 Работает" if active else "🟠 Приостановлен" if enabled else "🔴 Выключен"
-    if opts.get("sleep") and enabled and page == "raise":
-        status = "🌙 На паузе"
-    lines = [f"<b>{PLUGINS[page][0]}</b>", DESCRIPTIONS[page], "", status]
-    rows = []
+    lines = [f"<b>{PLUGINS[page][0]}</b>", indicator(page, opts), "", DESCRIPTIONS[page]]
+    rows = [[no(DISABLE) if enabled else yes(ENABLE), nav(CHECK)]]
     if reason:
-        lines.append("⚠️ " + escape(reason))
-    if enabled or not reason:
-        rows.append([no(DISABLE) if enabled else yes(ENABLE)])
+        lines.append("\n⚠️ " + escape(reason))
+    lines.append("")
     if page in INTERVALS:
         lines.append(f"Интервал · {human_delta(cfg[page + '_interval'] * 60)}")
         rows.append([nav(INTERVAL)])
+    if page == "raise":
+        listed = opts.get("listed", {})
+        lines.append(f"Активных лотов · {len(listed)}   Разделов · {len(set(listed.values()))}")
+        seconds = opts.get("raise_due", 0) - time.time()
+        if enabled and seconds > 0:
+            lines.append("Следующее поднятие не раньше чем через " + human_delta(seconds))
+        rows[-1].append(nav(MY_LOTS))
+        if issues := opts.get("unknown_raise"):
+            lines.append(f"Нужна сверка разделов · {len(issues)}")
+            rows.append([nav(CHECK_RAISE)])
     if page == "reminder":
         lines.append(f"Сообщений на заказ · до {cfg['reminder_limit']}")
         if cfg.get("reminder_template"):
             lines.append("Шаблон · " + escape(cfg["reminder_template"][:250]))
         rows[-1].append(nav(LIMIT))
-        rows.append([nav(TEMPLATE)])
+    if page == "support":
+        lines.append("Дополнение · " + escape((cfg.get("support_template") or "без дополнения")[:180]))
     if page in {"support", "reminder"}:
+        rows.append([nav(TEMPLATE), nav(PREVIEW)])
         rows.append([nav(DELIVERED)])
     if page == "payout":
         t = cfg.get("payout_threshold") or {}
         if t.get("amount"):
             lines.append(f"Порог · {escape(str(t['amount']))} {escape(str(t['currency']))}")
+        balances = opts.get("balances") or {}
+        for code in ("RUB", "USD", "EUR"):
+            if code in balances:
+                lines.append(f"Доступно · {escape(str(balances[code]))} {code}")
         if cfg.get("balance_lot"):
             lines.append("Лот · #" + escape(str(cfg["balance_lot"])))
+        lines.append('<a href="https://funpay.com/account/balance">Открыть финансы FunPay</a>')
         rows.append([nav(THRESHOLD), nav(BALANCE_LOT)])
     if page == "review":
         lines.append("")
@@ -79,11 +104,12 @@ def plugin(page, opts):
                 + " · "
                 + (escape(entry[:90]) + ("…" if len(entry) > 90 else "") if entry else "без ответа")
             )
-        rows.extend([[nav(k) for k in list(STARS)[:3]], [nav(k) for k in list(STARS)[3:]]])
+        rows.extend([[nav(k) for k in list(STARS)[:3]], [nav(k) for k in list(STARS)[3:]] + [nav(PREVIEW)]])
     if page == "delivery":
         depots = opts.get("warehouses", [])
         lines.append(f"Складов · {len(depots)}   Остаток · {sum(d['available'] for d in depots)}")
-        rows.append([nav(WAREHOUSES), nav(RESOLVE)])
+        lines.append(f"Привязано лотов · {len(opts.get('bindings', {}))}")
+        rows.extend([[nav(WAREHOUSES), nav(MY_LOTS)], [nav(RESOLVE)]])
     lines.append("Подтверждённых операций · " + str(opts.get("counters", {}).get(page, 0)))
     rows.append([nav(HISTORY), nav(BACK)])
     return "\n".join(lines), rows
@@ -98,6 +124,23 @@ def pager(offset, more):
     if more:
         result.append(nav(NEXT))
     return [result] if result else []
+
+
+def listed_lots(opts):
+    from .ui import BACK, nav
+
+    entries = sorted(opts.get("listed", {}).items(), key=lambda pair: (pair[1], pair[0]))
+    offset = opts.get("offset", 0)
+    lines = [f"<b>{MY_LOTS}</b> · {len(entries)}", "Активные предложения из профиля FunPay."]
+    for lot, section in entries[offset : offset + PAGE_SIZE]:
+        depot = opts.get("bindings", {}).get(lot)
+        label = f"склад №{depot}" if depot else "без склада"
+        lines.append(f'\n<a href="https://funpay.com/lots/offer?id={lot}">#{lot}</a> · {label}')
+        lines.append(f"Раздел #{section}")
+    if not entries:
+        lines.append("Пока нет подтверждённых лотов. Проверьте подключение и активность предложений.")
+    rows = pager(offset, len(entries) > offset + PAGE_SIZE)
+    return "\n".join(lines), rows + [[nav(BACK)]]
 
 
 def warehouse(opts):
@@ -124,7 +167,7 @@ def warehouse(opts):
     rows = pager(offset, len(depots) > offset + PAGE_SIZE)
     rows.append([yes(ADD_DEPOT)])
     if depots:
-        rows.extend([[nav(UPLOAD), nav(RENAME)], [nav(BIND), nav(UNBIND)], [no(DELETE)]])
+        rows.extend([[nav(UPLOAD), nav(RENAME)], [nav(BIND), nav(UNBIND)], [nav(MY_LOTS), no(DELETE)]])
     return "\n".join(lines), rows + [[nav(BACK)]]
 
 
@@ -140,14 +183,21 @@ def history(opts):
     for row in entries[:PAGE_SIZE]:
         stamp = datetime.fromtimestamp(row["updated"], MSK).strftime("%d.%m %H:%M")
         ref = escape(row["subject"])
-        lines.append(f"\n{stamp} МСК · #{ref} · {STATES[row['state']]}")
+        state = STATES[row["state"]]
+        if plugin == "raise" and row["state"] == "retired":
+            state = "сверено вручную"
+        lines.append(f"\n{stamp} МСК · #{ref} · {state}")
         if plugin == "delivery" and row["lot"]:
             lines.append(f"Лот #{escape(row['lot'])} · {row['qty']} шт.")
         if plugin == "support" and row["ref"]:
             number = escape(row["ref"])
-            lines.append(
-                f"Обращение №{number} · " + escape(opts.get("tickets", {}).get(row["subject"], "открыто"))
-            )
+            state = opts.get("tickets", {}).get(row["subject"], "open")
+            state = {"open": "создано", "closed": "закрыто"}.get(state, state)
+            lines.append(f"Обращение №{number} · " + escape(state))
+        if plugin == "raise" and row["ref"] and str(row["ref"]).isdigit():
+            due = int(row["ref"])
+            if 0 < due < 253402210800:
+                lines.append("Пауза до " + datetime.fromtimestamp(due, MSK).strftime("%d.%m %H:%M МСК"))
         if plugin == "reminder":
             lines.append(f"Попытка №{row['seq']}")
     return "\n".join(lines), pager(offset, len(entries) > PAGE_SIZE) + [[nav(BACK)]]

@@ -26,6 +26,7 @@ class Bot(Dialogs):
         self.dialogs = {}
         self.history = {}
         self.offsets = {}
+        self.lot_parents = {}
         self.connected = False
         self.refresh_lock = asyncio.Lock()
         self.version_lock = asyncio.Lock()
@@ -59,7 +60,16 @@ class Bot(Dialogs):
                 "chat_input": os.getenv("PILOT_KEY_CHAT", "1") == "1",
                 "offset": self.offsets.get(uid, 0),
             }
-            if page in {"home", "plugins", "account", "sales", "sleep", "warehouses", *plugins.PLUGINS}:
+            if page in {
+                "home",
+                "plugins",
+                "account",
+                "sales",
+                "sleep",
+                "warehouses",
+                "listed",
+                *plugins.PLUGINS,
+            }:
                 opts.update(plugins.options(s, snap, self.connected))
             if page == "branding":
                 opts.update(has_photo=branding.avatar(s) is not None, can_upload=uid == self.primary)
@@ -140,13 +150,22 @@ class Bot(Dialogs):
                     await self.show(uid, "Используйте кнопки текущего меню.")
                     return
                 elif text in {ui.BACK, ui.CANCEL}:
-                    self.pages[uid] = self.history[uid] if page == "history" else ui.PARENTS.get(page, "home")
+                    if page == "listed":
+                        self.pages[uid], self.offsets[uid] = self.lot_parents.pop(uid, ("plugins", 0))
+                    else:
+                        self.pages[uid] = (
+                            self.history[uid] if page == "history" else ui.PARENTS.get(page, "home")
+                        )
+                elif text in {pu.CHECK_RAISE, pu.CHECK_SLEEP}:
+                    kind = "raise" if text == pu.CHECK_RAISE else "sleep"
+                    await self.reconcile(uid, kind)
+                    return
                 elif text in ui.LINKS:
                     self.pages[uid] = ui.LINKS[text]
                 elif page == "home" and text == ui.REFRESH:
                     await self.show(uid, await self.refresh_account(manual=True))
                     return
-                elif page in {*plugins.PLUGINS, "warehouses", "history"}:
+                elif page in {*plugins.PLUGINS, "plugins", "listed", "warehouses", "history"}:
                     await self.plugin_action(uid, page, text)
                     return
                 else:
@@ -196,12 +215,23 @@ class Bot(Dialogs):
         elif page == "sleep":
             if text == cfg.SCHEDULE:
                 self.pages[uid] = "schedule"
+            elif text in {cfg.MANAGE_LOTS, cfg.PAUSE_ONLY}:
+                with s.tx():
+                    if not s.configured() or plugins.current_sleep(s) or s.pending_lots():
+                        raise InputError("Подключите FunPay и дождитесь завершения сверки лотов.")
+                    s.pset("sleep_manage", text == cfg.MANAGE_LOTS)
+                    s.pset("config_epoch", s.pget("config_epoch", 0) + 1)
             elif text in {cfg.SLEEP_ON, cfg.SLEEP_OFF}:
                 msg = (
                     "Состояние доступных лотов будет проверено при синхронизации."
                     if permitted("sleep")
+                    and s.configured()
+                    and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
+                    and not s.pget("denied:sleep")
                     else "Изменение лотов недоступно. Проверьте лоты вручную."
                 )
+                if not s.pget("sleep_manage", True):
+                    msg = "Меняется только пауза автоподнятия. Лоты остаются на витрине."
                 await self.prompt(
                     uid,
                     "sleep_on" if text == cfg.SLEEP_ON else "sleep_off",
@@ -288,7 +318,14 @@ class Bot(Dialogs):
             s.set("sleep_state", active)
             if previous is not None or active:
                 text = "🌙 Спящий режим включён." if active else "☀️ Спящий режим выключен."
-                if permitted("sleep") and s.configured():
+                if not s.pget("sleep_manage", True):
+                    text += " Меняется только пауза автоподнятия."
+                elif (
+                    permitted("sleep")
+                    and s.configured()
+                    and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
+                    and not s.pget("denied:sleep")
+                ):
                     text += " Сверка собственных лотов при синхронизации."
                 else:
                     text += " Управление лотами недоступно. Проверьте их вручную."
@@ -363,8 +400,8 @@ class Bot(Dialogs):
                     key,
                     include_events=True,
                     client=client,
-                    blocked=old.get("_blocked_sources", []),
-                    chat_blocked=bool(old.get("_chat_blocked")),
+                    blocked=() if check else old.get("_blocked_sources", []),
+                    chat_blocked=not check and bool(old.get("_chat_blocked")),
                     lot_id=s.pget("balance_lot"),
                 )
                 if old.get("id") and snap["id"] != old["id"]:

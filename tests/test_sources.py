@@ -61,6 +61,50 @@ class Sources(unittest.TestCase):
         self.client = FunPayClient(KEY, "pilot")
         self.client.write_guard = lambda name: True
 
+    def test_current_seller_markup_and_ownership(self):
+        from pilot import lots
+        from pilot.funpay import ProfileError, parse_account
+
+        header = """<body><a class="user-link-dropdown" href="https://funpay.com/users/42/">
+                    <div class="user-link-name">Seller</div></a>"""
+        group = """<div class="offer"><div class="offer-list-title-container">
+          <div class="offer-list-title"><h3><a href="https://funpay.com/lots/7/">Test</a></h3></div>
+          <a class="btn btn-default btn-plus" href="https://funpay.com/lots/7/trade">Продажи</a></div>
+          <div class="tc showcase-table">
+          <a class="tc-item" href="https://funpay.com/lots/offer?id=123"></a>
+          <a class="tc-item" data-user="17" href="/lots/offer?id=999"></a>
+          <a class="tc-item warning" href="/lots/offer?id=125"></a></div></div>"""
+        self.assertEqual(parse_account(header)[0]["id"], 42)
+        with self.assertRaises(ProfileError):
+            parse_account(header.replace("<body>", """<body data-app-data='{"userId":41}'>"""))
+        self.assertFalse(lots.profile_lots(group.replace("7/trade", "2/trade"), 42))
+        self.assertFalse(lots.profile_lots(group.replace("btn-plus", "btn-none"), 42))
+        self.assertEqual(lots.profile_lots(group, 42), {"123": "7"})
+        self.client.account = {"id": 42}
+        trade = (
+            header
+            + """<button class="js-lot-raise" data-game="8" data-node="7"></button>
+            <div class="tc showcase-table"><a class="tc-item" data-offer="123"
+                href="https://funpay.com/lots/offerEdit?node=7&amp;offer=123"></a></div>"""
+        )
+        with patch.object(self.client, "_request", side_effect=[header + group, trade, trade]):
+            self.client.rating()
+            self.assertEqual(lots.raise_target(self.client, "7", self.client.listed), "8")
+            self.assertIsNone(lots.raise_target(self.client, "7", {"456": "7"}))
+
+    def test_only_explicitly_available_money_and_singular_dates(self):
+        from pilot.funpay import parse_account_details
+        from pilot.profile_stats import age
+
+        account = json.loads(ACCOUNT)
+        for value, expected in (("20.50", {"RUB": "20.50"}), (0, {"RUB": "0"}), (-1, None), (True, None)):
+            account["data"]["balances"]["RUB"]["available"] = value
+            result = parse_account_details(json.dumps(account), 42)
+            self.assertEqual(result.get("available_balances"), expected)
+            self.assertEqual(result["balances"], {"RUB": "100.20"})
+        for value, seconds in (("час назад", 3600), ("неделю назад", 604800), ("минуту назад", 60)):
+            self.assertEqual(age(value), (seconds, seconds * 2))
+
     def test_account_full_read(self):
         orders = (
             BODY

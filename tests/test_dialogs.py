@@ -57,6 +57,142 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
         )
         return self.api.send.call_args.args[1] if self.api.send.called else ""
 
+    async def test_every_plugin_round_trip_and_restart(self):
+        snap = dict(SNAP, _lots={"123": "7"}, available_balances={"RUB": "120"})
+        self.s.connect(0, SECRET, snap)
+        self.b.connected = True
+        config = {
+            "raise": [pu.INTERVAL, "4ч"],
+            "review": ["5 ⭐", "Спасибо за отзыв о заказе {order_id}!"],
+            "reminder": [pu.INTERVAL, "2ч", pu.LIMIT, "3", pu.TEMPLATE, "Проверьте заказ #{order_id}"],
+            "support": [pu.INTERVAL, "2д", pu.TEMPLATE, "Подробности по #{order_id}"],
+            "payout": [pu.THRESHOLD, "100 RUB", pu.BALANCE_LOT, "https://funpay.com/lots/offer?id=123"],
+            "delivery": [pu.WAREHOUSES, pu.ADD_DEPOT, "Коды", pu.UPLOAD, "1"],
+        }
+        for name, (label, group) in ui.PLUGINS.items():
+            with self.subTest(plugin=name):
+                for key in ("/start", ui.MENU, ui.SALES if group == "sales" else ui.ACCOUNT, label):
+                    await self.press(key)
+                self.assertIn(pu.ENABLE, ui.values(self.b.render(1)[1]))
+                for key in config[name]:
+                    await self.press(key)
+                if name == "delivery":
+                    self.api.download_txt.return_value = b"demo-good\n"
+                    await self.press(None, document={"file_id": "id"})
+                    await self.press(pu.BIND)
+                    await self.press("1 https://funpay.com/lots/offerEdit?node=7&offer=123")
+                    await self.press(ui.BACK)
+                if name in {"review", "support", "reminder"}:
+                    self.assertIn("DEMO123", await self.press(pu.PREVIEW))
+                if name in {"delivery", "raise"}:
+                    self.assertIn("#123", await self.press(pu.MY_LOTS))
+                    await self.press(ui.BACK)
+                    self.assertEqual(self.b.pages[1], name)
+                await self.press(pu.ENABLE)
+                self.assertFalse(self.s.enabled(name))
+                await self.press(ui.CONFIRM)
+                self.assertTrue(self.s.enabled(name))
+                self.assertIn("Работает", self.b.render(1)[0])
+                await self.press(pu.HISTORY)
+                self.assertEqual(self.b.pages[1], "history")
+                await self.press(ui.BACK)
+                self.assertEqual(self.b.pages[1], name)
+                await self.press(pu.DISABLE)
+                self.assertFalse(self.s.enabled(name))
+                await self.press(pu.ENABLE)
+                await self.press(ui.CONFIRM)
+        self.assertIn("Активные плагины: 6", await self.press("/start"))
+        reopened = Store(self.root / "db", self.s.key)
+        bot = Bot(self.api, reopened, [1])
+        bot.connected = True
+        self.assertEqual(bot.options(1)["active"], set(ui.PLUGINS))
+        self.assertEqual(reopened.pget("reminder_interval"), 120)
+        self.assertEqual(reopened.pget("support_interval"), 2880)
+        self.assertEqual(reopened.pget("balance_lot"), "123")
+        self.assertEqual(reopened.bindings(), {"123": 1})
+        self.assertNotIn("demo-good", str(self.api.send.call_args_list))
+        await self.press(ui.MENU)
+        self.assertIn(pu.STOP_ALL, ui.values(self.b.render(1)[1]))
+        await self.press(pu.STOP_ALL)
+        self.assertFalse(any(self.s.enabled(name) for name in ui.PLUGINS))
+        self.assertEqual(self.s.bindings(), {"123": 1})
+        self.assertEqual(self.s.pget("reminder_limit"), 3)
+        self.assertNotIn(pu.STOP_ALL, ui.values(self.b.render(1)[1]))
+
+    async def test_paused_plugin_can_be_stopped_and_checked(self):
+        self.connect()
+        self.b.pages[1] = "payout"
+        self.assertIn("Порог", await self.press(pu.ENABLE))
+        self.assertNotIn(1, self.b.dialogs)
+        await self.press(pu.THRESHOLD)
+        await self.press("10 USD")
+        await self.press(pu.ENABLE)
+        self.assertIn("На паузе", await self.press(ui.CONFIRM))
+        self.s.refresh(1, dict(SNAP, _blocked_sources=["order_details", "chats"], _chat_blocked=True))
+        good = dict(SNAP, available_balances={"USD": "0"})
+        with (
+            patch("pilot.connection.fetch", return_value=good) as fetch,
+            patch("pilot.plugins.Engine.run") as run,
+        ):
+            self.assertIn("Работает", await self.press(pu.CHECK))
+            self.assertFalse(fetch.call_args.kwargs["blocked"])
+            self.assertFalse(fetch.call_args.kwargs["chat_blocked"])
+            run.assert_not_called()
+        self.b.connected = False
+        self.assertIn("Выключен", await self.press(pu.DISABLE))
+        self.assertFalse(self.s.enabled("payout"))
+
+    async def test_sleep_modes_and_schedule(self):
+        self.connect()
+        for key in (
+            ui.SETTINGS,
+            ui.SLEEP,
+            cfg.PAUSE_ONLY,
+            cfg.SCHEDULE,
+            cfg.EDIT_SCHEDULE,
+            "23:00 08:00 будни",
+        ):
+            await self.press(key)
+        self.assertFalse(self.s.pget("sleep_manage"))
+        self.assertTrue(self.s.get("schedule")["enabled"])
+        await self.press(cfg.SCHEDULE_OFF)
+        self.assertFalse(self.s.get("schedule")["enabled"])
+        await self.press(cfg.SCHEDULE_ON)
+        self.assertTrue(self.s.get("schedule")["enabled"])
+        for key in (cfg.SCHEDULE_OFF, ui.BACK, cfg.SLEEP_ON, ui.CONFIRM):
+            await self.press(key)
+        self.assertTrue(self.b.options(1)["sleep"])
+        self.assertNotIn(cfg.MANAGE_LOTS, ui.values(self.b.render(1)[1]))
+        for key in (cfg.SLEEP_OFF, ui.CONFIRM, cfg.MANAGE_LOTS):
+            await self.press(key)
+        self.assertTrue(self.s.pget("sleep_manage"))
+        self.assertFalse(self.b.options(1)["sleep"])
+
+    async def test_manual_reconciliation_never_replays_a_write(self):
+        from pilot import lots, plugins
+
+        self.connect()
+        with self.s.tx() as c:
+            c.execute("""INSERT INTO operations (account,plugin,subject,started,state,updated)
+                         VALUES('42','raise','7',10,'unknown',10)""")
+        self.s.pset("raise_due:7", 9999999999)
+        lots.record_lot(self.s, "123", "conflict")
+        self.b.pages[1] = "sleep"
+        self.assertIn("#123", await self.press(pu.CHECK_SLEEP))
+        await self.press(ui.CANCEL)
+        self.assertEqual(self.s.pending_lots(), 1)
+        await self.press(pu.CHECK_SLEEP)
+        await self.press(ui.CONFIRM)
+        self.assertEqual(self.s.pending_lots(), 0)
+        self.b.pages[1] = "raise"
+        self.assertIn("#7", await self.press(pu.CHECK_RAISE))
+        await self.press(ui.CONFIRM)
+        self.assertFalse(plugins.unresolved(self.s, "raise"))
+        self.assertEqual(self.s.pget("raise_due:7"), 9999999999)
+        self.assertEqual(self.s.history("raise")[0]["state"], "retired")
+        self.assertNotIn("raise", self.s.counters())
+        self.assertNotIn(pu.CHECK_RAISE, ui.values(self.b.render(1)[1]))
+
     async def test_private_and_admin_only(self):
         await self.press("/start", uid=3)
         await self.press("/start", chat={"id": 1, "type": "group"})

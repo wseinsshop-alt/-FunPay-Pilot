@@ -166,17 +166,17 @@ def import_legacy(db, cipher, tables):
                 (owner, oid, status, stamp, stamp, stamp if status == "delivered" else None),
             )
 
-        def operation(plugin, oid, stamp, status, ref=None, lot=None, qty=None):
+        def operation(plugin, oid, stamp, status, ref=None, lot=None, qty=None, *, account_id=owner):
             db.execute(
                 """INSERT OR IGNORE INTO operations
                 (account,plugin,subject,started,state,updated,ref,lot,qty) VALUES(?,?,?,?,?,?,?,?,?)""",
-                (owner, plugin, oid, stamp, status, stamp, ref, lot, qty),
+                (account_id, plugin, oid, stamp, status, stamp, ref, lot, qty),
             )
 
         for oid, lot, qty, state, stamp in records("reservations", owner):
             result = {"delivered": "done", "retired": "retired", "cancelled": "retired"}.get(state, "unknown")
             operation("delivery", oid, stamp, result, lot=lot, qty=qty)
-        for oid, ref, status, created, updated in records("tickets", owner):
+        for oid, ref, status, _created, updated in records("tickets", owner):
             operation("support", oid, updated, "done" if ref else "unknown", ref=ref)
             if ref:
                 save(db, scope + "ticket:" + str(oid), status)

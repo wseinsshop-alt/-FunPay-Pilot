@@ -13,10 +13,14 @@ CODES = {"₽": "RUB", "$": "USD", "€": "EUR", "RUB": "RUB", "USD": "USD", "EU
 def age(raw):
     if not isinstance(raw, str):
         return None
+    text = raw.strip().casefold()
+    # Russian singular relative dates omit the leading one, e.g. «неделю назад».
+    if text in {"секунду назад", "минуту назад", "час назад", "день назад", "неделю назад"}:
+        text = "1 " + text
     match = re.fullmatch(
-        r"(\d{1,5})\s*(сек(?:унд[аы]?)?|мин(?:ут[аы]?)?|час(?:а|ов)?|день|дня|дней|недел[яиюь]|"
+        r"(\d{1,5})\s*(сек(?:унд[ауы]?)?|мин(?:ут[ауы]?)?|час(?:а|ов)?|день|дня|дней|недел[яиюь]|"
         r"seconds?|minutes?|hours?|days?|weeks?)\.?\s*(?:назад|ago)?",
-        raw.strip().casefold(),
+        text,
     )
     if not match:
         return None

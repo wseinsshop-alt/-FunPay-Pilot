@@ -103,7 +103,7 @@ def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=N
         snap["scope"] = "page" if client.more_sales is not False or len(rows) < len(result) else "sales"
         snap["sales_stats"] = page_stats(rows, now=snap["observed_at"])
     lot_id = str(lot_id or os.environ.get("PILOT_BALANCE_LOT_ID", "")).strip()
-    if re.fullmatch(r"[1-9][0-9]{0,14}", lot_id):
+    if re.fullmatch(r"[1-9][0-9]{0,18}", lot_id):
         balance = read("balance_lot", lambda: client.lot_balance(lot_id))
         if isinstance(balance, dict):
             for field in ("balances", "available_balances"):
@@ -117,6 +117,8 @@ def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=N
         rating = read("rating", client.rating)
         if isinstance(rating, str) and rating:
             snap["rating"] = rating
+        if isinstance(getattr(client, "listed", None), dict):
+            snap["_lots"] = client.listed
     if include_events and os.getenv("PILOT_CHAT_READ_ALLOWED", "1") == "1":
         chats = read("chats", client.chats)
         if isinstance(chats, list):

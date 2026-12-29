@@ -28,14 +28,15 @@ REPO = "https://github.com/wseinsshop-alt/-FunPay-Pilot.git"
 DB = "pilot-dev.sqlite3"
 STAMP = b"FunPay Pilot v1\n"
 AVATAR = "78e0388a1d3a1011387de763f409de0698ebfc79303911a83bd3d5161bfc26be"
-FLAGS = {
-    "1": "PILOT_RAISE_ALLOWED",
-    "2": "PILOT_REVIEW_REPLIES_ALLOWED",
-    "3": "PILOT_BUYER_MESSAGES_ALLOWED",
-    "4": "PILOT_SUPPORT_TICKETS_ALLOWED",
-    "5": "PILOT_DELIVERY_ALLOWED",
-    "6": "PILOT_SLEEP_LOTS_ALLOWED",
-}
+FEATURES = (
+    "PILOT_READ_ALLOWED",
+    "PILOT_RAISE_ALLOWED",
+    "PILOT_REVIEW_REPLIES_ALLOWED",
+    "PILOT_BUYER_MESSAGES_ALLOWED",
+    "PILOT_SUPPORT_TICKETS_ALLOWED",
+    "PILOT_DELIVERY_ALLOWED",
+    "PILOT_SLEEP_LOTS_ALLOWED",
+)
 ENV = {
     "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
     "LANG": "C.UTF-8",
@@ -57,15 +58,42 @@ def require(condition, message="Проверка безопасности уст
         raise Failure(message)
 
 
-def step(i, title):
-    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb"
-    a, b, end = ("\033[1;96m", "\033[1;95m", "\033[0m") if color else ("", "", "")
-    meter = (
-        ("  " + b + "━━" * i + "┄┄" * (5 - i) + end)
-        if color and shutil.get_terminal_size().columns >= 65
-        else ""
-    )
-    print(f"\n  {a}{i:02}/05{end}  {title}{meter}", flush=True)
+STEPS = (
+    "Система и зависимости",
+    "Настройки бота и окружение Python",
+    "Проверка кода и плагинов",
+    "Резервная копия и база данных",
+    "Запуск и проверка Telegram",
+)
+
+
+def style(text, code):
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM", "dumb") != "dumb":
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def step(i):
+    label = style(f"{i:02}/05", "1;96")
+    meter = ""
+    if sys.stdout.isatty() and shutil.get_terminal_size().columns >= 60:
+        meter = style("━" * (i * 2), "96") + style("─" * (10 - i * 2), "90") + "  "
+    print(f"\n  {label}  {meter}{STEPS[i - 1]}", flush=True)
+
+
+def complete(release_version, *, preview=False):
+    status = " · пример завершения" if preview else " запущен"
+    print("\n  " + style("✓  FunPay Pilot " + release_version + status, "1;92"))
+    print("     Откройте " + style("/start", "1;96") + " в Telegram.")
+    print("     Подключение  →  Настройки / Golden Key")
+    print("     Автоматизация  →  Плагины / Аккаунт или Продажи\n")
+
+
+def verified_tests(output):
+    """Report the runner's count without printing debug traces or test data."""
+    matches = re.findall(rb"^Ran ([1-9][0-9]*) tests? in [0-9.]+s$", output, re.MULTILINE)
+    require(len(matches) == 1, "Не удалось подтвердить запуск тестов. Установка остановлена.")
+    return int(matches[0])
 
 
 def atomic(path, data, mode=0o600):
@@ -141,37 +169,27 @@ def validate_config(values):
     )
 
 
-def collect_config():
-    with (
-        open("/dev/tty", "w", encoding="utf-8", buffering=1) as tty,
-        open("/dev/tty", "r", encoding="utf-8") as reader,
-    ):
-        require(tty.isatty(), "Нужен интерактивный терминал.")
-        admins = getpass.getpass("    Telegram ID через запятую (скрытый ввод)  ›  ", stream=tty)
-        token = getpass.getpass("    Токен бота (скрытый ввод)  ›  ", stream=tty)
+def installation_config(path, enable_plugins=False):
+    """Existing server limits survive normal upgrades. No secrets in command arguments."""
+    if path.exists():
+        values = read_config(path)
+        if not enable_plugins:
+            print("     Сохраняем настройки из bot.env.")
+            return values
+    else:
+        print("     Оба поля скрыты. Первым укажите владельца.")
+        with open("/dev/tty", "w", encoding="utf-8", buffering=1) as tty:
+            require(tty.isatty(), "Нужен интерактивный терминал.")
+            admins = getpass.getpass("     Telegram ID через запятую  ›  ", stream=tty)
+            token = getpass.getpass("     Токен бота  ›  ", stream=tty)
         values = {
-            "PILOT_ADMINS": ",".join(v.strip() for v in admins.split(",")),
+            "PILOT_ADMINS": ",".join(dict.fromkeys(v.strip() for v in admins.split(","))),
             "PILOT_TOKEN": token.strip(),
         }
         validate_config(values)
-        print("    Разрешено чтение вашего аккаунта FunPay? [y/N] ", end="", file=tty, flush=True)
-        allowed = reader.readline().strip().casefold() in {"y", "yes", "да", "д"}
-        values["PILOT_READ_ALLOWED"] = str(int(allowed))
-        grants = ""
-        if allowed:
-            print(
-                "    Выберите только разрешённые площадкой операции\n"
-                "    1  Поднятие       2  Ответы на отзывы    3  Напоминания\n"
-                "    4  Поддержка      5  Выдача              6  Лоты во сне\n"
-                "    Номера через запятую или Enter для режима чтения  ›  ",
-                file=tty,
-                end="",
-                flush=True,
-            )
-            grants = reader.readline().strip().replace(" ", "")
-            require(not grants or re.fullmatch("[1-6](,[1-6])*", grants), "Неизвестный пункт.")
-        values.update({flag: str(int(n in grants)) for n, flag in FLAGS.items()})
-        return values
+    print("     Все 6 плагинов доступны. Переключатели находятся в Telegram.")
+    values.update(dict.fromkeys(FEATURES, "1"))
+    return values
 
 
 def copy_source(src, dest):
@@ -306,15 +324,16 @@ class Manager:
     def status(self, job, state):
         atomic(self.base / "status.json", json.dumps({"id": job["id"], "state": state}).encode(), 0o644)
 
-    def as_bot(self, release, *args, config=False, timeout=180):
+    def as_bot(self, release, *args, capture=False, timeout=180):
         env = {
             **ENV,
             "HOME": "/nonexistent",
             "PILOT_DEV_DATA": str(self.data),
             "PILOT_KEY_FILE": str(self.data / "stock.key"),
         }
-        subprocess.run(
+        return subprocess.run(
             [str(release / "venv/bin/python"), "-B", *args],
+            capture_output=capture,
             cwd=release / "src",
             env=env,
             user=self.uid,
@@ -366,10 +385,20 @@ class Manager:
                 timeout=420,
                 umask=0o022,
             )
-            self.as_bot(release, "-m", "pip", "check")
-            step(3, "Офлайн-тесты сборки")
+            self.as_bot(release, "-m", "pip", "check", capture=True)
+            print("     " + style("✓", "1;92") + "  Зависимости проверены")
+            step(3)
             require(len(list((release / "src/tests").glob("test_*.py"))) >= 3, "Нет тестов.")
-            self.as_bot(release, "-m", "unittest", "discover", "-s", "tests", "-q", timeout=300)
+            try:
+                result = self.as_bot(
+                    release, "-m", "unittest", "discover", "-s", "tests", "-q", capture=True, timeout=300
+                )
+            except subprocess.CalledProcessError:
+                raise Failure(
+                    "Тесты не пройдены. Выполните python3 -m unittest discover -s tests -v в окружении проекта."
+                ) from None
+            count = verified_tests(result.stderr)
+            print("     " + style("✓", "1;92") + f"  Все проверки пройдены · {count}")
             return release
         except BaseException:
             shutil.rmtree(release)
@@ -412,7 +441,7 @@ class Manager:
         for path in self.data.iterdir():
             self.owner(path, 0o600)
         self.owner(self.data, 0o700)
-        self.as_bot(release, "-m", "pilot", "prepare", config=True)
+        self.as_bot(release, "-m", "pilot", "prepare")
 
     def switch(self, target):
         if target is None:
@@ -472,7 +501,7 @@ class Manager:
             self.switch(release)
             if config is not None:
                 self.install_files(release)
-            step(5, "Запуск и проверка Telegram")
+            step(5)
             self.start()
             self.status(job, "ok")
             self.hold.unlink()
@@ -533,19 +562,19 @@ class Manager:
             "Мало места для новой версии и копии.",
         )
 
-    def install(self, src):
+    def install(self, src, *, enable_plugins=False):
         self.setup()
         if self.hold.exists():
             jobid = safe(self.hold).decode()
             require(re.fullmatch("[0-9a-f]{32}", jobid))
             self.rollback({"id": jobid})
         self.space()
-        step(2, "Защищённая конфигурация и Python venv")
-        config = read_config(self.env) if self.env.exists() else collect_config()
+        step(2)
+        config = installation_config(self.env, enable_plugins)
         release = self.build(src)
-        step(4, "Резервная копия и подготовка базы")
+        step(4)
         backup = self.activate(release, {"id": secrets.token_hex(16)}, config)
-        print(f"\n  ✓  FunPay Pilot {version(release / 'src')} запущен. Откройте /start в Telegram.")
+        complete(version(release / "src"))
         if (backup / "data").exists():
             print(f"     Копия данных  {backup}")
         print("     MIT  ·  Kewanmov (Auto Ticket)  ·  yungspiderq (OrdersDashboard)")
@@ -645,6 +674,11 @@ class Manager:
 
 
 def main():
+    if sys.argv[1:] == ["preview"]:
+        for i in range(2, 6):
+            step(i)
+        complete(version(Path(__file__).resolve().parents[1]), preview=True)
+        return
     require(os.geteuid() == 0, "Запустите через sudo.")
     os.umask(0o077)
     manager = Manager()
@@ -653,8 +687,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("Обслуживание Pilot уже выполняется.") from None
-        if sys.argv[1:] == ["install"]:
-            manager.install(Path(__file__).resolve().parents[1])
+        if sys.argv[1:] in (["install"], ["install", "--enable-plugins"]):
+            manager.install(Path(__file__).resolve().parents[1], enable_plugins=len(sys.argv) == 3)
         elif sys.argv[1:] == ["request"]:
             manager.request()
         elif sys.argv[1:] == ["uninstall"]:
@@ -675,6 +709,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except (KeyboardInterrupt, EOFError):
+        raise SystemExit("\n  ×  Установка прервана.") from None
     except Failure as exc:
         raise SystemExit("  ×  " + str(exc)) from None
     except Exception as exc:

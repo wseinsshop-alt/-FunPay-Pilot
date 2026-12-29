@@ -87,6 +87,84 @@ class PluginTest(unittest.TestCase):
             ok = self.engine().perform(which, target.oid)
             return ok, send
 
+    def test_disabled_plugin_and_source_cancel_inflight_work(self):
+        self.fresh(order())
+        engine = self.engine()
+        plugins.toggle(self.s, "delivery", False, snapshot())
+        self.enable("delivery")
+        self.assertFalse(engine.allowed("delivery"))
+        self.assertFalse(self.perform()[0])  # the previous order is outside the opt-in window
+        self.fresh(order("B"))
+        with patch.dict(os.environ, {"PILOT_ORDER_DETAILS_ALLOWED": "0"}):
+            self.assertFalse(self.engine().allowed("delivery"))
+            self.assertTrue(plugins.options(self.s, self.s.snapshot()[2], True)["reasons"]["delivery"])
+            self.engine().run()
+            self.client._request.assert_not_called()
+
+    def test_sleep_pause_only_and_rotation_after_unsafe_form(self):
+        self.s.set("sleep_override", {"baseline": False, "active": True})
+        self.s.pset("sleep_manage", False)
+        self.assertFalse(self.engine().allowed("sleep"))
+        self.s.pset("sleep_manage", True)
+        self.engine()
+        listed = {"123": "7", "124": "9"}
+        first = lots.LotForm("124", True, (("version", "1"),), "9")
+        paused = replace(first, active=False)
+        with (
+            patch("pilot.lots.inspect_lot", side_effect=[PilotError("unsafe"), first, paused]) as read,
+            patch("pilot.lots.set_active", side_effect=[paused, first]),
+        ):
+            with self.assertRaises(PilotError):
+                lots.sleep_step(self.s, self.client, [7], True, listed)
+            self.assertTrue(lots.sleep_step(self.s, self.client, [7], True, listed))
+            self.s.set("sleep_override", None)
+            self.engine()
+            self.assertTrue(lots.sleep_step(self.s, self.client, [7], False, {}))
+            read.assert_called_with(self.client, "124", "9")
+            self.assertEqual(self.s.pending_lots(), 0)
+
+    def test_duration_limits_links_and_templates(self):
+        self.assertEqual(plugins.parse_option("raise_interval", "2 ч"), 120)
+        self.assertEqual(plugins.parse_option("support_interval", "1д"), 1440)
+        self.assertEqual(plugins.lot_number("https://funpay.com/lots/offer?id=123"), "123")
+        for value in ("https://other.invalid/lots/offer?id=123", "0", "123&x=1", "-123"):
+            with self.assertRaises(InputError):
+                plugins.lot_number(value)
+        for name, value in (
+            ("reminder_limit", "1ч"),
+            ("support_interval", "1ч"),
+            ("raise_interval", "8д"),
+            ("unknown_interval", "100"),
+            ("review:5", "{unknown}"),
+            ("support_template", "x" * 901),
+        ):
+            with self.assertRaises(InputError):
+                plugins.parse_option(name, value)
+        plugins.configure(self.s, "support_template", "По заказу #{order_id}")
+        self.assertEqual(plugins.message_for(self.s, "support", "ABC"), "По заказу #ABC")
+        plugins.configure(self.s, "support_template", "-")
+        self.assertEqual(plugins.message_for(self.s, "support", "ABC"), "")
+
+    def test_rebinding_during_chat_check_cannot_change_the_goods(self):
+        self.fresh(order())
+        replacement = self.s.warehouse("Replacement")
+        self.s.import_codes(replacement, b"different-product")
+
+        def move_lot(*args):
+            self.s.unbind("123", self.w)
+            self.s.bind("123", replacement)
+            return 0
+
+        with (
+            patch("pilot.plugins.read_one", return_value=order()),
+            patch("pilot.market.prepare_message", side_effect=move_lot),
+            patch("pilot.market.send_message") as send,
+        ):
+            self.assertFalse(self.engine().perform("delivery", "A"))
+            send.assert_not_called()
+        self.assertFalse(self.s.history("delivery"))
+        self.assertEqual(sum(d["available"] for d in self.s.warehouses()), 3)
+
     def test_delivery_receipt_and_dedupe(self):
         self.fresh(order())
         ok, send = self.perform()

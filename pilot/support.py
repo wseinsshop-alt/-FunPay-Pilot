@@ -103,7 +103,17 @@ def prepare_ticket(client, key, order):
     return opener, tokens[0]
 
 
-def send_ticket(client, order, delivered, prepared):
+def body(order_id, delivered, note=None):
+    stamp = datetime.fromtimestamp(delivered, MSK).strftime("%d.%m.%Y %H:%M")
+    text = (
+        f"Здравствуйте! Прошу проверить заказ #{order_id}. "
+        f"Выдача отмечена продавцом {stamp} МСК. По данным FunPay заказ оплачен и ещё не завершён. "
+        "Прошу проверить исполнение и сообщить, нужны ли дополнительные сведения."
+    )
+    return text + ("\n" + note if note else "")
+
+
+def send_ticket(client, order, delivered, prepared, *, note=None):
     require(client, "support")
     if (
         not order.safe_paid
@@ -117,12 +127,7 @@ def send_ticket(client, order, delivered, prepared):
     opener, token = prepared
     headers = {"User-Agent": client.agent}
     order_id = order.oid
-    stamp = datetime.fromtimestamp(delivered, MSK).strftime("%d.%m.%Y %H:%M")
-    text = (
-        f"Здравствуйте! Прошу проверить заказ #{order_id}. "
-        f"Выдача отмечена продавцом {stamp} МСК. По данным FunPay заказ оплачен и ещё не завершён. "
-        "Прошу проверить исполнение и сообщить, нужны ли дополнительные сведения."
-    )
+    text = body(order_id, delivered, note)
     data = {
         "ticket[fields][1]": client.account["username"],
         "ticket[fields][2]": order_id,

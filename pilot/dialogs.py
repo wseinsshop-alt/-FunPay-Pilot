@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from html import escape
 
-from . import branding, plugins, ui, update_check
+from . import branding, plugins, support, ui, update_check
 from . import plugin_ui as pu
 from . import settings as cfg
 from .errors import InputError
@@ -38,9 +38,64 @@ class Dialogs:
         )
         await self.show(uid)
 
+    async def reconcile(self, uid, kind):
+        issues = plugins.unresolved(self.store, kind)
+        if not issues:
+            raise InputError("Все операции уже сверены.")
+        subject, expected = next(iter(issues.items()))
+        if kind == "raise":
+            url = f"https://funpay.com/lots/{subject}/trade"
+            hint = "Проверьте время последнего поднятия. После сверки возобновится обычное расписание."
+            label = "Раздел"
+        else:
+            url = f"https://funpay.com/lots/offerEdit?offer={subject}"
+            hint = "Установите нужное состояние вручную. Pilot снимет отметку о паузе и не изменит лот."
+            label = "Лот"
+        await self.prompt(
+            uid,
+            "reconcile",
+            f'<a href="{url}">{label} #{subject}</a> · осталось {len(issues)}.\n{hint}\n'
+            "Подтвердите только после проверки на FunPay.",
+            (kind, subject, expected),
+        )
+
     async def plugin_action(self, uid, page, text):
         s = self.store
-        if text in {pu.PREVIOUS, pu.NEXT}:
+        if text == pu.STOP_ALL:
+            with s.tx():
+                snap = s.snapshot()[2]
+                for name in plugins.PLUGINS:
+                    plugins.toggle(s, name, False, snap)
+            await self.show(uid, "Все шесть плагинов выключены. Настройки, склады и режим сна сохранены.")
+            return
+        if text == pu.CHECK:
+            note = await self.refresh_account(manual=True, check=True)
+            await self.show(
+                uid, note or "✅ Данные обновлены. Проверка не отправляет запросов на изменение FunPay."
+            )
+            return
+        if text == pu.PREVIEW:
+            oid = "DEMO123"
+            if page == "review":
+                previews = []
+                for i in range(1, 6):
+                    message = plugins.message_for(s, page, oid, i)
+                    if message:
+                        value = message[:230] + ("…" if len(message) > 230 else "")
+                        previews.append(f"{i} ⭐ · " + escape(value))
+                sample = "\n".join(previews) or "Сначала добавьте ответ для нужной оценки."
+            else:
+                message = plugins.message_for(s, page, oid)
+                if page == "support":
+                    message = support.body(oid, int(time.time()) - 86400, message)
+                sample = escape(message) or "Сначала сохраните шаблон."
+            await self.show(uid, "<b>Пример · без отправки</b>\n" + sample)
+            return
+        if text == pu.MY_LOTS:
+            self.lot_parents[uid] = page, self.offsets.get(uid, 0)
+            self.pages[uid] = "listed"
+            self.offsets[uid] = 0
+        elif text in {pu.PREVIOUS, pu.NEXT}:
             self.offsets[uid] = max(
                 0, self.offsets.get(uid, 0) + (pu.PAGE_SIZE if text == pu.NEXT else -pu.PAGE_SIZE)
             )
@@ -53,16 +108,26 @@ class Dialogs:
             self.offsets[uid] = 0
         elif text in {pu.ENABLE, pu.DISABLE}:
             if text == pu.ENABLE:
-                await self.prompt(
-                    uid, "enable", f"Включить «{plugins.PLUGINS[page][0]}» для этого аккаунта?", page
-                )
+                snapshot = s.snapshot()[2]
+                if reason := plugins.requirements(s, page, snapshot):
+                    raise InputError(reason)
+                if not self.connected:
+                    raise InputError("Сначала нажмите «Проверить».")
+                waiting = plugins.pause_reason(s, page, snapshot, self.connected)
+                prompt = f"Включить «{plugins.PLUGINS[page][0]}»?\n{pu.DESCRIPTIONS[page]}"
+                if waiting:
+                    prompt += "\n\nПлагин начнёт работу после снятия паузы. " + escape(waiting)
+                await self.prompt(uid, "enable", prompt, page)
                 return
             plugins.toggle(s, page, False, s.snapshot()[2])
+            await self.show(uid, "Плагин выключен. Настройки сохранены.")
+            return
         elif text in pu.STARS or text in {pu.INTERVAL, pu.LIMIT, pu.TEMPLATE, pu.THRESHOLD, pu.BALANCE_LOT}:
             if text == pu.INTERVAL:
                 lo, hi = plugins.INTERVALS[page]
                 field = page + "_interval"
-                msg = f"Интервал в минутах от {lo} до {hi}."
+                example = {"raise": "4ч", "reminder": "1д", "support": "2д"}[page]
+                msg = f"Интервал от {lo} до {hi} минут. Введите число минут или длительность, например {example}."
             elif text == pu.LIMIT:
                 field = "reminder_limit"
                 msg = "Сколько всего напоминаний отправлять по одному заказу? Укажите от 1 до 3."
@@ -71,12 +136,17 @@ class Dialogs:
                 msg = "Введите сумму и валюту, например 1500 RUB. Поддерживаются RUB, USD, EUR."
             elif text == pu.BALANCE_LOT:
                 field = "balance_lot"
-                msg = "ID существующего лота для чтения доступного баланса. Покупки не выполняются."
+                msg = "ID или ссылка на лот для чтения баланса. Отправьте «-», чтобы убрать лот. Покупок не будет."
             else:
-                field = pu.STARS.get(text, "reminder_template")
-                msg = f"Введите текст для «{text}». Можно использовать {{order_id}}."
-                if text in pu.STARS:
-                    msg += " Чтобы очистить шаблон, отправьте знак «-»."
+                field = pu.STARS.get(text, page + "_template")
+                msg = (
+                    "Введите дополнение к обращению." if page == "support" else f"Введите текст для «{text}»."
+                )
+                msg += (
+                    " До 900 символов. {order_id} заменяется номером заказа. Чтобы очистить, отправьте «-»."
+                )
+                if current := s.pget(field):
+                    msg += "\n\n<b>Сейчас</b>\n" + escape(current)
             await self.prompt(uid, "option", msg, field, "text")
             return
         elif text in {
@@ -94,7 +164,7 @@ class Dialogs:
                 pu.UPLOAD: "Укажите номер склада для загрузки TXT.",
                 pu.RENAME: "Введите номер склада и новое название через пробел.",
                 pu.DELETE: "Введите номер склада для удаления.",
-                pu.BIND: "Введите номер склада и ID собственного лота через пробел.",
+                pu.BIND: "Введите номер склада и ID или ссылку на свой лот, например 1 12345.",
                 pu.UNBIND: "Введите номер склада и ID лота через пробел.",
                 pu.RESOLVE: "Введите ID заказа из истории с пометкой «нужна сверка». Сначала проверьте отправку в чате покупателя.",
                 pu.DELIVERED: "Введите ID оплаченного заказа, по которому вы полностью выдали товар вручную.",
@@ -171,7 +241,7 @@ class Dialogs:
         if kind == pu.RENAME:
             s.rename(w, parts[1])
             return "Название склада изменено."
-        lot = parts[1].removeprefix("#")
+        lot = plugins.lot_number(parts[1])
         if kind == pu.BIND:
             s.bind(lot, w)
             return "Лот привязан. Перед выдачей проверяются продавец, лот, оплата и чат."
@@ -247,6 +317,8 @@ class Dialogs:
                 elif d.action == "option":
                     plugins.configure(self.store, d.value, text)
                     note = "✅ Настройка сохранена."
+                    if d.value == "balance_lot":
+                        note += " Нажмите «Проверить», чтобы обновить баланс."
                 elif d.action in {"factory_word", "remove_word"}:
                     if text != d.value:
                         raise InputError("Фраза не совпала. Действие отменено.")
@@ -322,7 +394,10 @@ class Dialogs:
                 if not self.connected:
                     raise InputError("Сначала проверьте подключение FunPay.")
                 plugins.toggle(s, d.value, True, s.snapshot()[2])
-                return "Плагин включён."
+                return "Плагин включён. Статус и настройки показаны ниже."
+            if d.action == "reconcile":
+                plugins.acknowledge(s, *d.value)
+                return "Проверка отмечена. Запросов на изменение FunPay не было."
             if d.action == "delete_depot":
                 with s.tx():
                     if d.value not in s.warehouses():

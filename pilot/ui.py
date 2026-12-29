@@ -205,15 +205,27 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         title = {"plugins": MENU, "account": ACCOUNT, "sales": SALES}[page]
         names = {p: name for p, (name, g) in PLUGINS.items() if page == "plugins" or g == page}
         text = f"<b>{title}</b>\nАктивных плагинов: {len(set(names) & active)} из {len(names)}"
+        for p, name in names.items():
+            text += f"\n{name}  ·  {pu.indicator(p, options)}"
         if page == "sales":
             warehouses = options.get("warehouses", [])
             text += f"\nСкладов: {len(warehouses)} · лотов: {len(options.get('bindings', {}))}"
             text += f"\nТоваров в наличии: {sum(d['available'] for d in warehouses)}"
         if page == "plugins":
-            return text, [[nav(ACCOUNT), nav(SALES)], *tail]
-        return text, [[yes(name) if p in active else no(name)] for p, name in names.items()] + tail
+            text += "\n\nАвтовыдача находится в «Продажах». Остальные плагины — в «Аккаунте»."
+            actions = [nav(pu.CHECK)]
+            if any(options.get("enabled", {}).values()):
+                actions.append(no(pu.STOP_ALL))
+            return text, [[nav(ACCOUNT), nav(SALES)], actions, *tail]
+        buttons = []
+        for p, name in names.items():
+            button = yes if p in active else nav if options.get("enabled", {}).get(p) else no
+            buttons.append([button(name)])
+        return text, buttons + tail
     if page in PLUGINS:
         return pu.plugin(page, options)
+    if page == "listed":
+        return pu.listed_lots(options)
     if page == "warehouses":
         return pu.warehouse(options)
     if page == "history":
@@ -297,14 +309,28 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
             if schedule:
                 rows.append([no(cfg.SCHEDULE_OFF) if schedule.get("enabled") else yes(cfg.SCHEDULE_ON)])
             return f"<b>{cfg.SCHEDULE}</b>\n{details}\nДни указывают начало интервала.", rows + tail
-        lots = (
-            "Изменение лотов недоступно. Проверьте их вручную."
-            if not options.get("lot_access")
-            else f"Лотов на паузе или на проверке: {options.get('pending_lots', 0)}. Сверка при синхронизации."
-        )
+        manage = options.get("sleep_lots", True)
+        pending = options.get("pending_lots", 0)
+        rows = [[no(cfg.SLEEP_OFF) if sleep else yes(cfg.SLEEP_ON)], [nav(cfg.SCHEDULE)]]
+        if not options.get("lot_access") or options.get("denied_sleep"):
+            lots = "Управление лотами недоступно. Проверьте их вручную."
+        else:
+            lots = "Приостанавливаю проверенные лоты." if manage else "Лоты остаются на витрине."
+            if not sleep and not pending:
+                rows.append([nav(cfg.PAUSE_ONLY if manage else cfg.MANAGE_LOTS)])
+            else:
+                lots += " Изменить режим можно после выхода из сна и сверки."
+        if not sleep and options.get("unknown_sleep"):
+            rows.append([nav(pu.CHECK_SLEEP)])
+        override = options.get("sleep_override") or {}
+        if override.get("until"):
+            until = datetime.fromtimestamp(override["until"], cfg.MSK).strftime("%d.%m %H:%M")
+            details += f"\nРучной режим до {until} МСК."
+        lots += f"\nЛотов на паузе или на проверке · {pending}"
         return (
-            f"<b>{SLEEP}</b> · {sleep_status}\n{details}\n\n{lots}\nВо сне автоподнятие приостанавливается.",
-            [[no(cfg.SLEEP_OFF) if sleep else yes(cfg.SLEEP_ON)], [nav(cfg.SCHEDULE)], *tail],
+            f"<b>{SLEEP}</b> · {sleep_status}\n{details}\n\n{lots}\n"
+            "Поднятие во сне остановлено. Оплаченные заказы продолжают обрабатываться.",
+            rows + tail,
         )
     if page == "update":
         result = options.get("update") or {}

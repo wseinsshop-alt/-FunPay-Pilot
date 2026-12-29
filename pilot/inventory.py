@@ -52,6 +52,10 @@ def codes(raw):
 
 
 class Inventory:
+    def _binding_changed(self):
+        # A previous worker must never draw from a newly bound warehouse.
+        self.pset("config_epoch", self.pget("config_epoch", 0) + 1)
+
     def warehouse(self, name):
         with self.tx() as c:
             if self.account() == "0":
@@ -97,6 +101,7 @@ class Inventory:
             c.execute("DELETE FROM lot_map WHERE depot=?", (w,))
             c.execute("DELETE FROM units WHERE depot=?", (w,))
             c.execute("DELETE FROM depots WHERE id=?", (w,))
+            self._binding_changed()
 
     def import_codes(self, w, raw, *, revision=None):
         items = codes(raw)
@@ -130,6 +135,7 @@ class Inventory:
                 "INSERT OR IGNORE INTO lot_map VALUES(?,?,?)", (self.account(), lot, w)
             ).rowcount:
                 raise InputError("Лот уже привязан. Сначала отвяжите его от прежнего склада.")
+            self._binding_changed()
 
     def unbind(self, lot, w):
         with self.tx() as c:
@@ -137,6 +143,7 @@ class Inventory:
                 "DELETE FROM lot_map WHERE account=? AND lot=? AND depot=?", (self.account(), lot, w)
             ).rowcount:
                 raise InputError("Привязка не найдена или изменилась.")
+            self._binding_changed()
 
     def bindings(self):
         with self.tx(False) as c:

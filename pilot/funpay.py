@@ -127,16 +127,27 @@ def parse_account(html):
     root = Document(html).root
     body = root.first(tag="body")
     try:
-        data = json.loads(body.attrs["data-app-data"]) if body else {}
-        raw_id = data["userId"]
+        data = json.loads(body.attrs["data-app-data"]) if body and "data-app-data" in body.attrs else {}
+        links = [
+            node for node in root.find(tag="a", cls="user-link-dropdown") if node.first(cls="user-link-name")
+        ]
+        link = links[0] if len(links) == 1 else None
+        match = re.fullmatch(
+            r"(?:https://funpay\.com)?/users/([1-9][0-9]{0,19})/", link.attrs.get("href", "") if link else ""
+        )
+        raw_id = data.get("userId", match[1] if match else None)
+        if "userId" not in data and not match:
+            raise ValueError
         if raw_id in (None, False, 0, "0", ""):
             raise SessionMissing("На странице нет активного сеанса.")
-        if type(raw_id) not in (str, int):
+        if type(raw_id) not in (str, int) or not re.fullmatch(r"[1-9][0-9]{0,19}", str(raw_id)):
+            raise ValueError
+        if len(links) > 1 or (match and match[1] != str(raw_id)):
             raise ValueError
         user_id = int(raw_id)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ProfileError("Не удалось распознать страницу профиля.") from None
-    username = value(root, "user-link-name")
+    username = value(link or root, "user-link-name")
     if not username or user_id <= 0:
         raise ProfileError("Не удалось подтвердить имя и ID профиля.")
     return {
@@ -222,6 +233,14 @@ def parse_account_details(payload, expected_id):
                 held[code] = amount
         if held:
             result["deal_balances"] = held
+    # A wallet total or money in escrow is never a withdrawable amount.
+    available = {}
+    for code in ("RUB", "USD", "EUR"):
+        entry = balances.get(code) if isinstance(balances, dict) else None
+        if isinstance(entry, dict) and (amount := decimal_amount(entry.get("available"))) is not None:
+            available[code] = amount
+    if available:
+        result["available_balances"] = available
     if totals:
         result["balances"] = totals
         if currency in totals:
@@ -416,7 +435,7 @@ class FunPayClient:
             "/lots/offerSave",
             "/orders/review",
         ) and not re.fullmatch(
-            r"(?:/users/\d+/|/lots/offer\?id=[1-9]\d{0,14}|/lots/offerEdit\?offer=[1-9]\d{0,18}|/lots/[1-9]\d{0,12}/trade)",
+            r"(?:/users/\d+/|/lots/offer\?id=[1-9]\d{0,18}|/lots/offerEdit\?(?:node=[1-9]\d{0,12}&)?offer=[1-9]\d{0,18}|/lots/[1-9]\d{0,12}/trade)",
             path,
         ):
             raise PilotError("Неизвестный маршрут.")
@@ -502,7 +521,7 @@ class FunPayClient:
         return parse_account_details(self._profile_payload, self.account["id"])
 
     def lot_balance(self, lot_id):
-        if not re.fullmatch(r"[1-9]\d{0,14}", str(lot_id)):
+        if not re.fullmatch(r"[1-9]\d{0,18}", str(lot_id)):
             raise ValueError("Неверный ID лота.")
         if self.account is None:
             self.profile()
