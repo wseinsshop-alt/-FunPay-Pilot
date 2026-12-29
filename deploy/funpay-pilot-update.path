@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch for authorized FunPay Pilot update requests
+
+[Path]
+PathExists=/var/lib/funpay-pilot/update.request
+Unit=funpay-pilot-update.service
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=multi-user.target
