@@ -54,6 +54,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(values["PILOT_ADMINS"], "12,34")
             self.assertNotIn("PILOT_GOLDEN_KEY", values)
             self.assertEqual(values["PILOT_READ_ALLOWED"], "0")
+            self.assertEqual(values["PILOT_KEY_CHAT"], "1")
             self.cfg.write_bytes(install.config_bytes(values))
             self.assertEqual(install.read_config(self.cfg), values)
             ids.assert_called_once()
