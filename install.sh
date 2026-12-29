@@ -87,7 +87,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=90
 User=$USER_NAME
 Group=$USER_NAME
 WorkingDirectory=$BASE/current/src
@@ -105,8 +107,7 @@ ReadWritePaths=$BASE/data
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-if systemctl enable --now "$UNIT"; then sleep 4; fi
-if ! systemctl is-active --quiet "$UNIT"; then
+if ! systemctl enable --now "$UNIT" || ! systemctl is-active --quiet "$UNIT"; then
     echo "Новая служба не подтвердила запуск."
     systemctl stop "$UNIT" || true
     if [[ -f "$backup/unit" ]]; then
