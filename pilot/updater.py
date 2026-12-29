@@ -2,7 +2,7 @@
 import os
 import re
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from . import __version__
 
 VERSION_URL = "https://raw.githubusercontent.com/wseinsshop-alt/-FunPay-Pilot/main/pilot/__init__.py"
@@ -14,7 +14,7 @@ def version_tuple(value):
     return tuple(map(int, value.split(".")))
 
 def latest_version():
-    with urlopen(VERSION_URL, timeout=10) as response:
+    with urlopen(Request(VERSION_URL, headers={'Cache-Control': 'no-cache', 'User-Agent': 'FunPay-Pilot'}), timeout=10) as response:
         body = response.read(4096).decode("utf-8")
     match = re.search(r"__version__\s*=\s*['\"](\d+\.\d+\.\d+)['\"]", body)
     if not match:
