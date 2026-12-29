@@ -39,7 +39,7 @@ CATALOG = {
     "support": Plugin(
         "🎫 Автообращение",
         "account",
-        "Уведомляет администратора бота, если после отмеченной доставки заказ долго не подтверждён.",
+        "Готовит запрос сотруднику поддержки FunPay после выдачи и истечения времени ожидания. Отправка на FunPay пока не подключена.",
         "Срабатываний",
     ),
     "payout": Plugin(
@@ -110,6 +110,8 @@ def plugin_state(store, plugin):
         return "⏸ Пауза. " + reason
     if plugin == "reminder":
         return "⏸ Отправка покупателю не подключена"
+    if plugin == "support":
+        return "⏸ Отправка обращения в FunPay не подключена"
     if (
         plugin == "raise"
         and not store.get("raise_interval")
