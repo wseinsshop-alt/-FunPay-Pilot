@@ -57,3 +57,31 @@ class Core(unittest.TestCase):
             self.assertEqual(snap["balance"],"0 ₽")
             client.orders.assert_called_once()
             self.assertNotIn("total",snap)
+
+    def test_api_profile_and_currency_zero(self):
+        import json
+        from pilot.funpay import FunPayClient
+        client=FunPayClient("synthetic"*4,"fixture")
+        data={"status":"SUCCESS","data":{"user_id":42,"username":"Fixture",
+              "currency":"RUB","balances":{"RUB":{"amount":0},"USD":{"amount":"12.50"}},
+              "session":{"csrf_token":"fixture"}}}
+        with patch.object(client,"_request",return_value=json.dumps(data)) as read:
+            self.assertEqual(client.profile(),{"id":42,"username":"Fixture"})
+            result=client.details()
+            self.assertEqual(result["balances"],{"RUB":"0","USD":"12.50"})
+            self.assertNotIn("available_balances",result)
+            read.assert_called_once_with("/api/account/get")
+        text,_=ui.render("home",result)
+        self.assertIn("Баланс: 0 ₽, 12.50 $",text)
+
+    def test_no_fallback_after_access_denied(self):
+        from pilot.funpay import FunPayClient,AccessDenied
+        client=FunPayClient("synthetic"*4,"fixture")
+        with patch.object(client,"_request",side_effect=AccessDenied("fixture")) as read:
+            with self.assertRaises(AccessDenied): client.profile()
+            read.assert_called_once_with("/api/account/get")
+
+    def test_offer_balance_is_not_total(self):
+        from pilot.funpay import parse_lot_balance
+        data='<body data-app-data=\'{"userId":42}\'><div class="user-link-name">Fixture</div><select name="method" data-balance-total-rub="100" data-balance-rub="0"></select></body>'
+        self.assertEqual(parse_lot_balance(data,42),{"balances":{"RUB":"100"},"available_balances":{"RUB":"0"}})
