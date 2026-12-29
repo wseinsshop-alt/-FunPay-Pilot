@@ -7,13 +7,7 @@ USER_NAME=funpay-pilot-dev
 UNIT=funpay-pilot-dev.service
 REPO=https://github.com/wseinsshop-alt/-FunPay-Pilot.git
 printf '\033[1;36m'
-cat <<'LOGO'
-##### #   # #   # ####   ###  #   #     ####  ##### #      ###  #####
-#     #   # ##  # #   # #   #  # #      #   #   #   #     #   #   #
-####  #   # # # # ####  #####   #       ####    #   #     #   #   #
-#     #   # #  ## #     #   #   #       #       #   #     #   #   #
-#      ###  #   # #     #   #   #       #     ##### #####  ###    #
-LOGO
+printf '\n  Fun Pay\n\n'
 printf '\033[0m\n'
 exec 9>/run/funpay-pilot-dev-install.lock
 flock -n 9 || { echo "Установка уже выполняется."; exit 1; }
