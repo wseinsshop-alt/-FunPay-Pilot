@@ -144,7 +144,10 @@ def profile_snapshot(profile, orders, details, now):
                 snap["currency"] = code
                 break
     if orders:
+        from .profile_stats import page_summary
+
         snap.update(order_counts(orders))
+        snap["sales_summary"] = page_summary(orders)
     for k in ("balance", "currency", "available", "rating", "reviews"):
         value = details.get(k)
         if value is not None and not isinstance(value, bool) and str(value).strip():
