@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone
 
 from cryptography.fernet import InvalidToken
-from .funpay import FunPayClient, EventPlugins, PilotError
+from .funpay import FunPayClient, EventPlugins, PilotError, order_counts
 from .telegram import TelegramError
 
 
@@ -29,6 +29,11 @@ def load_key(store):
         raise PilotError("Не удалось прочитать ключ.") from None
 
 
+def key_configured(store):
+    value = store.get("funpay_key_cipher")
+    return bool(os.environ.get("PILOT_GOLDEN_KEY")) if value is None else bool(value)
+
+
 async def monitor(store, api, admins, stop, changed):
     client = None
     plugins = EventPlugins()
@@ -45,8 +50,21 @@ async def monitor(store, api, admins, stop, changed):
                 del key
             def fetch():
                 profile = client.profile()
-                return profile, client.orders(), client.chats()
-            profile, orders, chats = await asyncio.to_thread(fetch)
+                orders = client.orders()
+                chats = client.chats()
+                details = {}
+                try:
+                    details = client.details()
+                except PilotError:
+                    pass
+                try:
+                    rating = client.rating()
+                    if rating:
+                        details["rating"] = rating
+                except PilotError:
+                    pass
+                return profile, orders, chats, details
+            profile, orders, chats, details = await asyncio.to_thread(fetch)
             if changed.is_set():
                 client = None
                 plugins = EventPlugins()
@@ -55,6 +73,8 @@ async def monitor(store, api, admins, stop, changed):
             snap = {
                 "account": profile["username"],
                 "balance": profile["balance"] or "не отображается",
+                **order_counts(orders),
+                **details,
                 "observed_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
             }
             store.set("funpay_live", {
