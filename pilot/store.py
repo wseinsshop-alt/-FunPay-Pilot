@@ -296,7 +296,7 @@ class Store(Inventory):
                 "обращения": c.execute("SELECT count(*) FROM tickets WHERE status='open'").fetchone()[0],
                 "задания": c.execute("""SELECT count(*) FROM tasks t
                     WHERE (plugin IN ('reminder','support') OR id LIKE 'delivery:%')
-                    AND state='pending' AND NOT EXISTS(SELECT 1 FROM notices n WHERE n.task=t.id)""").fetchone()[
+                    AND (state='sending' OR (state='pending' AND NOT EXISTS(SELECT 1 FROM notices n WHERE n.task=t.id)))""").fetchone()[
                     0
                 ],
             }
