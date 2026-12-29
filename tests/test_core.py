@@ -3,10 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
 from cryptography.fernet import Fernet
-from pilot import ui, connection
-from pilot.store import Store
+
+from pilot import connection, ui
 from pilot.funpay import parse_account
+from pilot.store import Store
 from pilot.telegram import keyboard
 
 
@@ -76,6 +78,7 @@ class Core(unittest.TestCase):
 
     def test_api_profile_and_currency_zero(self):
         import json
+
         from pilot.funpay import FunPayClient
 
         client = FunPayClient("synthetic" * 4, "fixture")
@@ -99,7 +102,7 @@ class Core(unittest.TestCase):
         self.assertIn("Баланс: 0 ₽, 12.50 $", text)
 
     def test_no_fallback_after_access_denied(self):
-        from pilot.funpay import FunPayClient, AccessDenied
+        from pilot.funpay import AccessDenied, FunPayClient
 
         client = FunPayClient("synthetic" * 4, "fixture")
         with patch.object(client, "_request", side_effect=AccessDenied("fixture")) as read:

@@ -5,7 +5,9 @@ import os
 import time
 from html import escape
 
-from . import connection, plugin_ui as pu, plugins, settings as cfg, ui, update_check
+from . import branding, connection, plugins, ui, update_check
+from . import plugin_ui as pu
+from . import settings as cfg
 from .dialogs import Dialogs
 from .errors import InputError
 from .funpay import AccessDenied, FunPayClient, PilotError, RateLimited, SessionMissing
@@ -19,6 +21,7 @@ POLL_INTERVAL = 120
 class Bot(Dialogs):
     def __init__(self, api, store, admins):
         self.api, self.store, self.admins = api, store, set(admins)
+        self.primary = next(iter(admins))
         self.pages = {}
         self.dialogs = {}
         self.history = {}
@@ -58,6 +61,8 @@ class Bot(Dialogs):
             }
             if page in {"home", "plugins", "account", "sales", "sleep", "warehouses", *plugins.PLUGINS}:
                 opts.update(plugins.options(s, snap, self.connected))
+            if page == "branding":
+                opts.update(has_photo=branding.avatar(s) is not None, can_upload=uid == self.primary)
             if page == "history":
                 plugin = self.history[uid]
                 opts["history_plugin"] = plugin
@@ -219,6 +224,14 @@ class Bot(Dialogs):
                 s.set("schedule", schedule)
                 s.set("sleep_override", None)
                 self.sync_sleep()
+        elif page == "branding" and text == branding.UPLOAD and uid == self.primary:
+            await self.prompt(
+                uid,
+                "avatar",
+                "Пришлите оригинальный JPEG как файл без сжатия, до 1 МБ. Фото бота изменится только после применения оформления.",
+                mode="file",
+            )
+            return
         elif page == "branding" and text == cfg.APPLY:
             await self.prompt(
                 uid, "branding", "Применить оформление? Username и краткое описание сохранятся."

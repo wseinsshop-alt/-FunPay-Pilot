@@ -9,9 +9,9 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.client import HTTPException
-from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import (
@@ -208,6 +208,11 @@ def parse_account_details(payload, expected_id):
     currency = currency_code(data.get("currency"))
     if currency in {"RUB", "USD", "EUR"}:
         result["currency"] = currency
+    if type(data.get("review_count")) is int and data["review_count"] >= 0:
+        result["review_count"] = data["review_count"]
+    rating = decimal_amount(data.get("rating"))
+    if rating is not None and Decimal(rating) <= 5:
+        result["rating"] = rating
     deal = data.get("deal")
     if isinstance(deal, dict) and isinstance(deal.get("balances"), dict):
         held = {}
@@ -301,6 +306,12 @@ def parse_orders(html):
     result = []
     for row in root.find(cls="tc-item"):
         order_id = value(row, "tc-order").lstrip("#").strip()
+        if not order_id:
+            link = re.fullmatch(
+                r"(?:https://funpay\.com)?/orders/([A-Za-z0-9]{1,32})/?", row.attrs.get("href", "")
+            )
+            if link:
+                order_id = link[1]
         if not re.fullmatch(r"[a-zA-Z0-9]{1,32}", order_id):
             continue
         desc = row.first(cls="order-desc")

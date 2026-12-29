@@ -6,3 +6,13 @@ __pycache__/
 *.sqlite*
 *.key
 assets/avatar.jpg
+*.db
+*.db-*
+*.enc
+*.zip
+*.pem
+123_codex_final.txt
+data/
+backups/
+bot.env*
+*.session

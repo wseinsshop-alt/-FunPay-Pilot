@@ -3,6 +3,7 @@
 from datetime import datetime
 from html import escape
 
+from .dashboard import human_delta
 from .plugins import DEFAULTS, INTERVALS, PLUGINS
 from .settings import MSK
 
@@ -52,7 +53,7 @@ def plugin(page, opts):
     if enabled or not reason:
         rows.append([no(DISABLE) if enabled else yes(ENABLE)])
     if page in INTERVALS:
-        lines.append(f"Интервал · {cfg[page + '_interval']} мин")
+        lines.append(f"Интервал · {human_delta(cfg[page + '_interval'] * 60)}")
         rows.append([nav(INTERVAL)])
     if page == "reminder":
         lines.append(f"Сообщений на заказ · до {cfg['reminder_limit']}")

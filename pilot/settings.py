@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
+
 from .funpay import order_counts
 
 MSK = ZoneInfo("Europe/Moscow")
@@ -22,7 +23,6 @@ NOTICES = {
     "system": "⚠️ Ошибки системы",
     "key": "🔑 Ошибка Golden Key",
 }
-UNAVAILABLE = {"dispute", "review", "rating"}
 INSTALL_UPDATE = "⬆️ Установить обновление"
 DAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 ALL_ON, ALL_OFF = "🔔 Включить всё", "🔕 Выключить всё"

@@ -1,6 +1,6 @@
 THIRD-PARTY NOTICES — FunPay • Pilot
 
-Feature references and independently adapted order workflows:
+Adapted workflows in pilot/support.py and pilot/dashboard.py:
 Auto Ticket — Kewanmov (@kewanmov), https://github.com/Kewanmov/FunPay-Cardinal-Auto-Ticket
 MIT License
 
@@ -50,6 +50,10 @@ SOFTWARE.
 
 
 Advanced Profile Stat — @sidor0912 (feature inspiration, independent implementation; original license not established, original source not bundled).
+
+FunPayBotEngine — funpayhub and Qvvonk, https://github.com/funpayhub/funpaybotengine
+MIT License
+
 Copyright (c) 2025 - Present (funpayhub <github.com/funpayhub> and Qvvonk <github.com/qvvonk>)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this

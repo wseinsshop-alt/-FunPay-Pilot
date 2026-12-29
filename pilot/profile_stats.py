@@ -3,7 +3,8 @@
 import re
 import time
 from decimal import Decimal
-from .funpay import order_counts, decimal_amount
+
+from .funpay import decimal_amount, order_counts
 
 WINDOWS = (("day", 86400), ("week", 604800), ("month", 2592000))
 CODES = {"₽": "RUB", "$": "USD", "€": "EUR", "RUB": "RUB", "USD": "USD", "EUR": "EUR"}

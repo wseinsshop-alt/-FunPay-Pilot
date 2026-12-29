@@ -127,6 +127,17 @@ def observe(store, snap, *, baseline=False):
             if not baseline and changed_amounts(before, compared, increasing=kind == "available"):
                 out.append((kind, label))
             store.pset("last:" + field, {**before, **values})
+        review_count = snap.get("review_count")
+        if type(review_count) is int:
+            prior = store.pget("last:review_count", old.get("review_count"))
+            if (
+                not baseline
+                and type(prior) is int
+                and review_count > prior
+                and not any(k == "review" for k, _ in out)
+            ):
+                out.append(("review", f"Новых отзывов в профиле — {review_count - prior}."))
+            store.pset("last:review_count", review_count)
         rating = snap.get("rating")
         if rating is not None and rating != "":
             previous = store.pget("last:rating", old.get("rating"))

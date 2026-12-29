@@ -3,8 +3,11 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
 from cryptography.fernet import Fernet
-from pilot import settings as cfg, ui, branding
+
+from pilot import branding, ui
+from pilot import settings as cfg
 from pilot.store import Store
 
 

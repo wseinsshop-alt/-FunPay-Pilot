@@ -7,6 +7,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from . import lots, market, support
+from .dashboard import fill_template
 from .errors import InputError
 from .funpay import AccessDenied, PilotError, RateLimited, TemporaryError
 from .inventory import valid_order
@@ -77,6 +78,12 @@ def requirements(store, plugin, snap):
         return "Операция недоступна без отдельного разрешения в конфигурации VPS."
     if store.pget("denied:" + plugin):
         return "Площадка отклонила запрос. Проверьте доступ и подключение."
+    if (
+        plugin in {"reminder", "delivery", "support"}
+        and snap.get("_facts")
+        and not any(type(row.get("disputed")) is bool for row in snap["_facts"].values())
+    ):
+        return "FunPay не подтвердил статус спора. Отправка недоступна."
     if plugin == "payout":
         target = store.pget("payout_threshold") or {}
         if not target.get("amount"):
@@ -298,7 +305,7 @@ class Engine:
                 text = None
             else:
                 name = "reminder_template" if plugin == "reminder" else f"review:{order.review}"
-                text = parse_option(name, s.pget(name, "")).replace("{order_id}", oid)
+                text = fill_template(parse_option(name, s.pget(name, "")), oid)
                 if plugin == "reminder" and oid not in text:
                     text = f"Заказ #{oid}\n" + text
             now = self.now()
@@ -475,7 +482,12 @@ class Engine:
         return False
 
     def run(self):
+        snap = self.s.snapshot()[2]
         for plugin in ("sleep", "delivery", "review", "support", "reminder", "raise"):
+            if plugin in {"review", "support", "reminder", "delivery"} and "order_details" in snap.get(
+                "_blocked_sources", []
+            ):
+                continue
             if not self.allowed(plugin) or (
                 plugin == "sleep" and not self.sleep and not self.s.pending_lots()
             ):

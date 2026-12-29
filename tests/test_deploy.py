@@ -1,0 +1,315 @@
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from deploy import manager as m
+from pilot import backup, update_check
+from pilot.errors import InputError
+from pilot.store import Store
+
+SRC = Path(__file__).resolve().parents[1]
+SECRET = "fixture" * 5
+
+
+class Sandbox(m.Manager):
+    """Real filesystem, Python preparation and SQLite. No host administration."""
+
+    def __init__(self, root):
+        super().__init__(root / "opt", root / "units")
+        self.units.mkdir()
+        self.setup_dirs()
+        self.running = False
+        self.fail = False
+        self.calls = []
+        self.uid, self.gid = os.getuid(), os.getgid()
+
+    def setup_dirs(self):
+        for d in (self.base, self.releases, self.admin, self.requests, self.backups):
+            d.mkdir()
+        m.atomic(self.marker, m.STAMP)
+
+    def verify_root(self, install=False):
+        if not self.marker.is_file():
+            raise m.Failure("Нет установки")
+
+    def account(self, install):
+        pass
+
+    def owner(self, path, mode):
+        path.chmod(mode)
+
+    def system(self, *args, check=True):
+        self.calls.append(args)
+        if args[0] == "restart":
+            if self.fail:
+                self.fail = False
+                (self.data / m.DB).write_bytes(b"broken new DB")
+                raise m.Failure("Startup failure")
+            self.running = True
+        if args[0] in ("stop", "disable") and args[-1] == m.BOT:
+            self.running = False
+        if args[0] == "is-active":
+            return 0 if self.running else 3
+        return 0
+
+    def as_bot(self, release, *args, **kwargs):
+        env = {
+            "PATH": os.environ["PATH"],
+            "PILOT_DEV_DATA": str(self.data),
+            "PILOT_KEY_FILE": str(self.data / "stock.key"),
+        }
+        subprocess.run(
+            [sys.executable, "-B", *args], cwd=release / "src", env=env, check=True, capture_output=True
+        )
+
+    def stage(self, name):
+        release = self.releases / name
+        release.mkdir()
+        m.copy_source(SRC, release / "src")
+        return release
+
+
+class Deployment(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.manager = Sandbox(self.root)
+        self.m = self.manager
+        self.config = {"PILOT_TOKEN": "13:" + SECRET, "PILOT_ADMINS": "11,12", "PILOT_READ_ALLOWED": "1"}
+        ctx = redirect_stdout(StringIO())
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+    def install(self):
+        self.first = self.m.stage("build.first")
+        self.m.activate(self.first, {"id": "a" * 32}, self.config)
+        self.assertTrue(self.m.running)
+        self.s = Store(self.m.data / m.DB, (self.m.data / "stock.key").read_bytes().strip())
+        self.s.connect(0, SECRET, {"id": 42, "account": "Seller"})
+        self.s.set_notices(11, ["key"], False)
+        self.s.pset("review:5", "Спасибо!")
+        self.s.pset("enabled:review", True)
+        w = self.s.warehouse("W")
+        self.s.import_codes(w, b"unique-item")
+        self.s.bind("7", w)
+        self.s.offset(1800)
+
+    def healthy(self):
+        s = Store(self.m.data / m.DB, (self.m.data / "stock.key").read_bytes().strip())
+        s.check()
+        self.assertEqual(s.read()[1], SECRET)
+        self.assertEqual(s.pget("review:5"), "Спасибо!")
+        self.assertTrue(s.enabled("review"))
+        self.assertEqual(s.warehouses()[0]["available"], 1)
+        self.assertFalse(s.notice(11, "key"))
+        self.assertEqual(s.offset(), 1800)
+        self.assertTrue(self.m.running)
+        self.assertFalse(self.m.hold.exists())
+        self.assertEqual(self.m.env.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(SECRET, str(self.m.calls))
+
+    def test_update_and_rollback(self):
+        self.install()
+        release = self.m.stage("build.second")
+        before = (self.m.data / m.DB).read_bytes()
+        backup_path = self.m.activate(release, {"id": "b" * 32})
+        self.assertEqual(before, (backup_path / "data" / m.DB).read_bytes())
+        self.assertEqual(self.m.current.resolve(), release)
+        self.healthy()
+        before = (self.m.data / m.DB).read_bytes()
+        self.m.fail = True
+        with self.assertRaises(m.Failure):
+            self.m.activate(self.m.stage("build.third"), {"id": "c" * 32})
+        self.assertEqual(self.m.current.resolve(), release)
+        self.assertEqual(before, (self.m.data / m.DB).read_bytes())
+        self.assertEqual(json.loads((self.m.base / "status.json").read_text())["state"], "rollback")
+        self.healthy()
+
+    def test_failed_migration_rolls_back(self):
+        self.install()
+        with patch.object(self.m, "as_bot", side_effect=m.Failure("Migration failure")):
+            with self.assertRaises(m.Failure):
+                self.m.activate(self.m.stage("build.bad"), {"id": "d" * 32})
+        self.assertEqual(self.m.current.resolve(), self.first)
+        self.healthy()
+
+    def test_missing_key_never_overwritten(self):
+        self.install()
+        (self.m.data / "stock.key").unlink()
+        with self.assertRaises(m.Failure):
+            self.m.activate(self.m.stage("build.bad"), {"id": "e" * 32})
+        self.assertFalse((self.m.data / "stock.key").exists())
+
+    def test_first_start_failure(self):
+        self.m.fail = True
+        with self.assertRaises(m.Failure):
+            self.m.activate(self.m.stage("build.first"), {"id": "a" * 32}, self.config)
+        self.assertFalse(self.m.current.is_symlink())
+        self.assertFalse(self.m.env.exists())
+        self.assertFalse((self.m.units / m.BOT).exists())
+
+    def test_removal_preserves_siblings(self):
+        self.install()
+        others = [self.root / "H1Reward", self.root / "AutoReward", self.m.units / "other.service"]
+        for path in others:
+            path.write_bytes(b"leave intact")
+        (self.m.data / "foreign-link").symlink_to(others[0])
+        self.m.uninstall()
+        self.assertFalse(self.m.base.exists())
+        self.assertTrue(all(path.read_bytes() == b"leave intact" for path in others))
+        self.assertFalse(any("Reward" in str(call) for call in self.m.calls))
+
+    def test_pinned_job_rejects_moving_head(self):
+        self.install()
+        job = {
+            "id": "d" * 32,
+            "action": "update",
+            "sha": "b" * 40,
+            "version": "9.0.0",
+            "created": int(time.time()),
+        }
+        with patch("subprocess.run"), patch("subprocess.check_output", return_value=b"c" * 40):
+            with self.assertRaises(m.Failure):
+                self.m.checkout(self.first / "src", job)
+        for changes in ({"sha": "../"}, {"id": "x"}, {"action": "exec"}, {"path": "/tmp/x"}, {"created": 1}):
+            with self.assertRaises(m.Failure):
+                m.validate_job({**job, **changes}, int(time.time()))
+
+    def test_update_request_consumption_and_failure(self):
+        self.install()
+        target = {"latest": "9.0.0", "newer": True, "checked": int(time.time()), "sha": "d" * 40}
+        with patch.dict(os.environ, {"PILOT_MAINTENANCE_DIR": str(self.m.requests)}):
+            job_id = update_check.request("update", target)
+            with self.assertRaises(InputError):
+                update_check.request("update", target)
+            with (
+                patch.object(self.m, "space"),
+                patch.object(self.m, "checkout", side_effect=m.Failure("bad checkout")),
+            ):
+                with self.assertRaises(m.Failure):
+                    self.m.request()
+            self.assertEqual(update_check.read_status(), {"id": job_id, "state": "aborted"})
+            self.assertFalse((self.m.requests / "request.json").exists())
+            self.healthy()
+
+    def test_version_is_bound_to_commit(self):
+        header = json.dumps({"ref": "refs/heads/main", "object": {"type": "commit", "sha": "a" * 40}})
+        with patch("pilot.update_check.get", side_effect=[header, '__version__ = "9.0.0"']) as get:
+            result = update_check.check()
+        self.assertTrue(result["newer"])
+        self.assertIn("a" * 40, get.call_args.args[0])
+        with patch(
+            "pilot.update_check.get", return_value=header.replace("refs/heads/main", "refs/heads/evil")
+        ):
+            self.assertIn("error", update_check.check())
+
+    def test_install_scripts(self):
+        for name in ("install.sh", "uninstall.sh"):
+            subprocess.run(["bash", "-n", str(SRC / name)], check=True)
+        text = (SRC / "install.sh").read_text()
+        self.assertNotIn("AutoReward", text)
+        self.assertNotIn("H1Reward", text)
+        self.assertIn("FunPay Pilot", text)
+        self.assertIn("getpass.getpass", (SRC / "deploy/manager.py").read_text())
+        self.assertIn("Type=notify", (SRC / "deploy" / m.BOT).read_text())
+
+
+class Database(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name)
+        self.path = self.root / "db"
+        self.key = Fernet.generate_key()
+
+    def test_07_migration_idempotent(self):
+        with sqlite3.connect(self.path) as c:
+            c.execute("CREATE TABLE vault(id INTEGER PRIMARY KEY,revision INTEGER,secret BLOB,snapshot TEXT)")
+            c.execute(
+                "INSERT INTO vault VALUES(1,4,?,?)", (Fernet(self.key).encrypt(SECRET.encode()), '{"id":42}')
+            )
+            c.execute("CREATE TABLE preferences(owner INTEGER,k TEXT,v TEXT,PRIMARY KEY(owner,k))")
+            c.execute("""INSERT INTO preferences VALUES(11,'notice:key','false')""")
+        for _ in range(2):
+            s = Store(self.path, self.key)
+            self.assertEqual(s.read(), (4, SECRET, {"id": 42}))
+            self.assertFalse(s.notice(11, "key"))
+            self.assertEqual(s.account(), "42")
+        with self.assertRaises(InvalidToken):
+            Store(self.path, Fernet.generate_key())
+
+    def test_06_migration_preserves_stock_templates_tickets(self):
+        cipher = Fernet(self.key)
+        old = {
+            "account_id": 42,
+            "funpay_key_cipher": cipher.encrypt(SECRET.encode()).decode(),
+            "review:positive": "Спасибо",
+            "enabled:review": True,
+            "notice:11:confirmed": False,
+            "telegram_offset": 21,
+        }
+        with sqlite3.connect(self.path) as c:
+            c.executescript("""PRAGMA user_version=1;
+                CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
+                CREATE TABLE warehouses(id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE bindings(lot TEXT,warehouse INTEGER);
+                CREATE TABLE stock(id INTEGER PRIMARY KEY,warehouse INTEGER,digest TEXT,secret BLOB,state TEXT,order_id TEXT);
+                CREATE TABLE tickets(order_id TEXT,external_id TEXT,status TEXT,created INTEGER,updated INTEGER);
+                INSERT INTO warehouses VALUES(3,'warehouse');
+                INSERT INTO bindings VALUES('900',3);
+                INSERT INTO tickets VALUES('ORDER','99','open',7,8);""")
+            c.executemany("INSERT INTO settings VALUES(?,?)", [(k, json.dumps(v)) for k, v in old.items()])
+            c.execute("INSERT INTO stock VALUES(7,3,'digest',?,'available',NULL)", (cipher.encrypt(b"unit"),))
+        s = Store(self.path, self.key)
+        self.assertEqual(s.read()[1], SECRET)
+        self.assertEqual(s.pget("review:5"), "Спасибо")
+        self.assertTrue(s.enabled("review"))
+        self.assertFalse(s.notice(11, "closed_order"))
+        self.assertEqual(s.offset(), 21)
+        self.assertEqual(s.warehouses()[0]["available"], 1)
+        self.assertEqual(s.history("support")[0]["ref"], "99")
+        self.assertIn("900", s.bindings())
+        s.check()
+
+    def test_newer_schema_is_untouched(self):
+        with sqlite3.connect(self.path) as c:
+            c.execute("PRAGMA user_version=700")
+        before = self.path.read_bytes()
+        with self.assertRaises(InputError):
+            Store(self.path, self.key)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_encrypted_online_backup_and_restore(self):
+        s = Store(self.path, self.key)
+        s.connect(0, SECRET, {"id": 42})
+        s.pset("review:1", "private template")
+        s.import_codes(s.warehouse("Goods"), b"synthetic-unit")
+        encrypted = self.root / "backup.enc"
+        backup.backup(self.path, encrypted, self.key)
+        self.assertNotIn(b"private template", encrypted.read_bytes())
+        s.factory_reset()
+        restored = self.root / "restored"
+        with encrypted.open("rb") as stream:
+            backup.restore(stream, restored, self.key)
+        copy = Store(restored, self.key)
+        self.assertEqual(copy.read()[1], SECRET)
+        self.assertEqual(copy.pset("enabled:review", True), None)
+        self.assertEqual(copy.pget("review:1"), "private template")
+        self.assertEqual(copy.warehouses()[0]["available"], 1)
+        before = restored.read_bytes()
+        encrypted.write_bytes(encrypted.read_bytes()[:-1] + bytes([encrypted.read_bytes()[-1] ^ 1]))
+        with encrypted.open("rb") as stream, self.assertRaises(ValueError):
+            backup.restore(stream, restored, self.key, replace=True)
+        self.assertEqual(before, restored.read_bytes())

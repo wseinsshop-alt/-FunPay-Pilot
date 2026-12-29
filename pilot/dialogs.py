@@ -7,7 +7,9 @@ import time
 from dataclasses import dataclass
 from html import escape
 
-from . import branding, plugin_ui as pu, plugins, settings as cfg, ui, update_check
+from . import branding, plugins, ui, update_check
+from . import plugin_ui as pu
+from . import settings as cfg
 from .errors import InputError
 from .inventory import valid_order
 from .telegram import TelegramError
@@ -198,6 +200,27 @@ class Dialogs:
                     raise InputError("Сообщение не удалось удалить. Удалите его вручную. Ключ не обработан.")
                 await self.replace_key(uid, d, text)
                 return
+            if d.action == "avatar" and uid == self.primary:
+                try:
+                    image = await self.api.download_document(m.get("document"), (".jpg", ".jpeg"))
+                except TelegramError:
+                    raise InputError("Загрузка JPEG не подтверждена.") from None
+                if self.store.snapshot()[0] != d.revision:
+                    raise InputError("Аккаунт изменился.")
+                import hashlib
+
+                note = (
+                    "Контрольная сумма совпала."
+                    if hashlib.sha256(image).hexdigest() == branding.AVATAR_SHA256
+                    else "Файл отличается от контрольной суммы прежней сборки. Подтверждайте только если это ваш оригинал."
+                )
+                await self.prompt(
+                    uid,
+                    "save_original",
+                    note + " Сохранить присланный JPEG как оригинал Pilot на сервере?",
+                    image,
+                )
+                return
             if d.action == "txt":
                 if not deleted:
                     raise InputError("Не удалось удалить документ. Удалите его вручную. Импорт отменён.")
@@ -273,6 +296,9 @@ class Dialogs:
                 s.disconnect()
                 self.connected = False
                 return "✅ Ключ отключён." + warning
+            if d.action == "save_original" and uid == self.primary:
+                branding.save_original(s, d.value)
+                return "Оригинал сохранён. Нажмите «Применить»."
             if d.action == "branding":
                 snap = s.snapshot()[2]
                 if not self.connected or not snap.get("account"):

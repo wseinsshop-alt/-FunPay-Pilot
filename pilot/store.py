@@ -12,8 +12,8 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 from .errors import InputError
-from .migration import migrate
 from .inventory import Inventory
+from .migration import migrate
 
 
 class Store(Inventory):
@@ -107,13 +107,20 @@ class Store(Inventory):
         with self.tx() as c:
             if self.snapshot()[0] != revision:
                 return False
-            if self.account() != new and self.pending_lots():
+            if (
+                self.account() != new
+                and c.execute(
+                    "SELECT 1 FROM sleep_lots WHERE account=? AND state IN ('disabling','restoring','disabled')",
+                    (self.account(),),
+                ).fetchone()
+            ):
                 raise InputError("Сначала проверьте лоты спящего режима.")
             c.execute(
                 "UPDATE vault SET revision=revision+1,secret=?,snapshot=? WHERE id=1",
                 (self.cipher.encrypt(key.encode()), json.dumps(snap, ensure_ascii=False)),
             )
             self.set("last_account", new)
+            c.execute("DELETE FROM preferences WHERE owner=0 AND k LIKE ?", (f"fp:{new}:denied:%",))
             self.set("blocked", None)
             self.set("last_failure", None)
             self._forget_account_notices(c)
@@ -288,7 +295,6 @@ class Store(Inventory):
             c.execute("INSERT OR IGNORE INTO spent SELECT digest FROM units WHERE state!='available'")
             for table in (
                 "outbox",
-                "preferences",
                 "legacy_archive",
                 "lot_map",
                 "units",
@@ -299,4 +305,6 @@ class Store(Inventory):
                 "event_keys",
             ):
                 c.execute(f"DELETE FROM {table}")
-            c.execute("DELETE FROM runtime WHERE k!='offset' AND k NOT LIKE 'received:%' AND k!='rate_until'")
+            c.execute("""DELETE FROM preferences WHERE k NOT IN ('avatar_digest','telegram_bot_id','rate_until',
+                         'next:poll','next:candidate','maintenance_seen')""")
+            c.execute("DELETE FROM runtime WHERE k!='offset' AND k NOT LIKE 'received:%'")

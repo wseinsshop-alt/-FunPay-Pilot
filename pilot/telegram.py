@@ -172,14 +172,23 @@ class Telegram:
             return result
 
     async def download_txt(self, document):
-        if not isinstance(document, dict) or not str(document.get("file_name", "")).lower().endswith(".txt"):
-            raise InputError("Отправьте TXT документом.")
+        return await self.download_document(document, (".txt",))
+
+    async def download_document(self, document, extensions):
+        if not isinstance(document, dict) or not str(document.get("file_name", "")).lower().endswith(
+            extensions
+        ):
+            raise InputError("Отправьте документ " + ", ".join(extensions) + ".")
         size = document.get("file_size")
         if type(size) is not int or not 1 <= size <= MAX_TXT or not document.get("file_id"):
-            raise InputError("Нужен непустой TXT до 1 МБ.")
+            raise InputError("Нужен непустой документ до 1 МБ.")
         item = await self.call("getFile", file_id=document["file_id"])
         path = item.get("file_path") if isinstance(item, dict) else None
-        if not isinstance(path, str) or not re.fullmatch(r"documents/[A-Za-z0-9_-]+\.[Tt][Xx][Tt]", path):
+        if (
+            not isinstance(path, str)
+            or not re.fullmatch(r"documents/[A-Za-z0-9_-]+\.[A-Za-z]{3,4}", path)
+            or not path.lower().endswith(extensions)
+        ):
             raise InputError("Не удалось проверить путь файла в Telegram.")
 
         def read():

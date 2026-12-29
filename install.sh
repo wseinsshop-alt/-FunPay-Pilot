@@ -4,7 +4,19 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ "$(id -u)" == 0 ]] || { printf 'Запустите установку через sudo.\n' >&2; exit 1; }
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
-    printf '\n   \033[1;96mFunPay \033[1;97mPilot\033[0m\n\n'
+    width="$(tput cols 2>/dev/null || echo 0)"
+    if [[ "$width" =~ ^[0-9]+$ && "$width" -ge 72 && "$(locale charmap 2>/dev/null)" == UTF-8 ]]; then
+        printf '\n'
+        printf '   \033[1;96m%s    \033[1;95m%s\033[0m\n' \
+          '█████ █   █ █   █ ████   ███  █   █' '████  █████ █      ███  █████' \
+          '█     █   █ ██  █ █   █ █   █  █ █ ' '█   █   █   █     █   █   █  ' \
+          '████  █   █ █ █ █ ████  █████   █  ' '████    █   █     █   █   █  ' \
+          '█     █   █ █  ██ █     █   █   █  ' '█       █   █     █   █   █  ' \
+          '█      ███  █   █ █     █   █   █  ' '█     █████ █████  ███    █  '
+        printf '\n'
+    else
+        printf '\n   \033[1;96mFunPay \033[1;95mPilot\033[0m\n\n'
+    fi
 else
     printf '\n   FunPay Pilot\n\n'
 fi

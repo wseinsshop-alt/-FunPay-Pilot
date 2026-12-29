@@ -69,7 +69,16 @@ def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=N
 
     details = read("details", client.details)
     if isinstance(details, dict):
-        for k in ("balance", "available", "currency", "balances", "available_balances", "deal_balances"):
+        for k in (
+            "balance",
+            "available",
+            "currency",
+            "balances",
+            "available_balances",
+            "deal_balances",
+            "rating",
+            "review_count",
+        ):
             if details.get(k) is not None and details[k] != "":
                 snap[k] = details[k]
     result = read("orders", client.orders)
@@ -100,7 +109,11 @@ def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=N
             for field in ("balances", "available_balances"):
                 if balance.get(field):
                     snap[field] = {**snap.get(field, {}), **balance[field]}
-    if include_events and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1":
+    if (
+        include_events
+        and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
+        and ("rating" not in snap or permitted("raise") or permitted("sleep"))
+    ):
         rating = read("rating", client.rating)
         if isinstance(rating, str) and rating:
             snap["rating"] = rating

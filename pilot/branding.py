@@ -2,8 +2,10 @@
 
 import hashlib
 import os
+import tempfile
 from pathlib import Path
 
+from .errors import InputError
 from .telegram import TelegramError
 
 NAME = "✈️ FunPay • Pilot"
@@ -24,17 +26,48 @@ def description(username):
     )
 
 
-def avatar():
-    path = Path(os.environ.get("PILOT_AVATAR_FILE", "assets/avatar.jpg"))
-    try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 100_000:
-            return None
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if hashlib.sha256(data).hexdigest() == AVATAR_SHA256:
-        return data
+UPLOAD = "📷 Загрузить оригинал"
+
+
+def avatar(store=None):
+    roots = [Path(os.environ.get("PILOT_AVATAR_FILE", "assets/avatar.jpg"))]
+    valid = {AVATAR_SHA256}
+    if store is not None:
+        roots.insert(0, store.path.parent / "avatar.jpg")
+        valid.add(store.get("avatar_digest"))
+    for path in roots:
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_000_000:
+                continue
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() in valid:
+                return data
+        except OSError:
+            continue
     return None
+
+
+def save_original(store, data):
+    if (
+        not isinstance(data, bytes)
+        or not 4 < len(data) <= 1_000_000
+        or not data.startswith(b"\xff\xd8\xff")
+        or not data.endswith(b"\xff\xd9")
+    ):
+        raise InputError("Требуется исходный файл JPEG.")
+    path = store.path.parent / "avatar.jpg"
+    if avatar(store) is not None or path.is_symlink():
+        raise InputError("Оригинал уже сохранён или путь недоступен.")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".photo-")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp, path)
+        store.set("avatar_digest", hashlib.sha256(data).hexdigest())
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 async def _read(api, key):
@@ -107,7 +140,7 @@ async def apply(api, store, username):
             results.append("✅ " + label)
         except TelegramError:
             results.append(f"⚠️ {label} — результат не подтверждён")
-    image = avatar()
+    image = avatar(store)
     if image is None:
         results.append("⚠️ Аватарка сохранена без изменений. Нужен оригинальный JPEG.")
     else:

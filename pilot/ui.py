@@ -1,9 +1,12 @@
 """Compact Telegram menus with HTML-escaped values and typed ReplyKeyboard buttons."""
 
-from html import escape
 from datetime import datetime
+from html import escape
 from zoneinfo import ZoneInfo
-from . import __version__, settings as cfg, branding, plugin_ui as pu
+
+from . import __version__, branding
+from . import plugin_ui as pu
+from . import settings as cfg
 from .plugins import PLUGINS
 
 SEP = "━━━━━━━━━━━━━━━━━━"
@@ -234,15 +237,19 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
     if page == "branding":
         if not connected or not snap.get("account"):
             return f"<b>{BRAND}</b>\nДля применения оформления подключите FunPay.", [[nav(GOLD), nav(BACK)]]
+        has_photo = options.get("has_photo", False)
+        rows = [[yes(cfg.APPLY), no(CANCEL)]]
+        if not has_photo and options.get("can_upload"):
+            rows.insert(0, [nav(branding.UPLOAD)])
         photo = (
             "Оригинальный JPEG проверен."
-            if branding.avatar()
+            if has_photo
             else "Оригинальный JPEG недоступен. Текущее фото сохранится."
         )
         return (
             f"<b>{BRAND}</b>\n{photo}\n\n<b>{branding.NAME}</b>\n"
             + escape(branding.description(snap["account"])),
-            [[yes(cfg.APPLY), no(CANCEL)]],
+            rows,
         )
     if page == "notices":
         prefs = options.get("notices", {})
@@ -260,6 +267,10 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         if not snap.get("available_balances"):
             missing.add("available")
         for field in ("review", "disputed"):
+            if field == "review" and "review_count" in snap:
+                continue
+            if field == "disputed" and "disputed" in snap.get("_orders", {}).values():
+                continue
             if not any(field in info for info in (snap.get("_facts") or {}).values()):
                 missing.add("review" if field == "review" else "dispute")
         for kind, label in cfg.NOTICES.items():
