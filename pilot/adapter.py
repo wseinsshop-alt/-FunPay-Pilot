@@ -37,6 +37,7 @@ def key_configured(store):
 async def monitor(store, api, admins, stop, changed):
     client = None
     plugins = EventPlugins()
+    optional_blocked = set()
     while not stop.is_set():
         changed.clear()
         try:
@@ -47,22 +48,25 @@ async def monitor(store, api, admins, stop, changed):
                     await changed.wait()
                     continue
                 client = FunPayClient(key, os.environ.get("PILOT_USER_AGENT", "FunPay-Pilot/1.0"))
+                optional_blocked.clear()
                 del key
             def fetch():
                 profile = client.profile()
                 orders = client.orders()
                 chats = client.chats()
                 details = {}
-                try:
-                    details = client.details()
-                except PilotError:
-                    pass
-                try:
-                    rating = client.rating()
-                    if rating:
-                        details["rating"] = rating
-                except PilotError:
-                    pass
+                if "details" not in optional_blocked:
+                    try:
+                        details = client.details()
+                    except PilotError:
+                        optional_blocked.add("details")
+                if "rating" not in optional_blocked:
+                    try:
+                        rating = client.rating()
+                        if rating:
+                            details["rating"] = rating
+                    except PilotError:
+                        optional_blocked.add("rating")
                 return profile, orders, chats, details
             profile, orders, chats, details = await asyncio.to_thread(fetch)
             if changed.is_set():
