@@ -181,15 +181,17 @@ class Engine:
                 if c.execute("SELECT 1 FROM tickets WHERE order_id=?", (order,)).fetchone():
                     continue
                 message = (
-                    f"🎫 Черновик для поддержки · заказ #{order}\n"
-                    f"Здравствуйте! По заказу #{order} я отметил доставку. "
-                    "Прошу проверить текущий статус заказа.\nНе отправлено. Сверьте сведения вручную."
+                    f"🎫 Требуется внимание администратора\nЗаказ #{order}\n"
+                    "После отметки доставки истекло время ожидания подтверждения.\n"
+                    "Проверьте статус заказа на FunPay и при необходимости обратитесь в поддержку."
                 )
             else:
                 template = self.s.get("reminder_template")
                 if not template:
                     continue
-                message = f"⏳ Черновик напоминания · заказ #{order}\nПроверьте статус перед ручной отправкой.\n{template}"
+                # Buyer messages are not admin notifications. Keep the task for a
+                # supported buyer-message transport; never misreport a delivery.
+                message = template
             self.s.queue(plugin + ":" + order, plugin, created + minutes * 60, message)
 
     def _balance(self, eid, p, now):
@@ -257,6 +259,23 @@ class Engine:
     def _drafts(self, c, now):
         if not self.s.enabled("support") or self.s.get("sleep", False):
             return
+        # Replace legacy draft text only for unsent support notifications.
+        pending = c.execute(
+            """SELECT id FROM tasks WHERE plugin='support' AND state='pending' AND due<=?
+               AND NOT EXISTS(SELECT 1 FROM notices WHERE task=tasks.id)""",
+            (now,),
+        ).fetchall()
+        for row in pending:
+            order = row[0].removeprefix("support:")
+            c.execute(
+                "UPDATE tasks SET message=? WHERE id=?",
+                (
+                    f"🎫 Требуется внимание администратора\nЗаказ #{order}\n"
+                    "После отметки доставки истекло время ожидания подтверждения.\n"
+                    "Проверьте статус заказа на FunPay и при необходимости обратитесь в поддержку.",
+                    row[0],
+                ),
+            )
         rows = c.execute(
             """SELECT t.id FROM tasks t LEFT JOIN tickets k ON k.order_id=substr(t.id,9)
                          WHERE t.plugin='support' AND t.state='pending' AND t.due<=? AND k.order_id IS NULL
@@ -297,7 +316,8 @@ class Engine:
         with self.s.tx() as c:
             paused = self.s.get("sleep", False)
             active = [
-                p for p in PLUGINS if self.s.enabled(p) and (not paused or p in ("delivery", "payout"))
+                p for p in PLUGINS
+                if p != "reminder" and self.s.enabled(p) and (not paused or p in ("delivery", "payout"))
             ]
             active.append("sleep")
             params = ",".join("?" for _ in active)
