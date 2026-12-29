@@ -360,7 +360,9 @@ class Bot(Dialogs):
         os.replace(out.name, directory / "ready.json")
 
     async def run(self, stop):
-        with self.s.tx():
+        with self.s.tx() as c:
+            # An interrupted external request might already have succeeded.
+            c.execute("UPDATE tasks SET state='unknown' WHERE state='sending' AND plugin IN ('reminder','support')")
             live = self.s.get("funpay_live", {})
             if live.get("connected"):
                 self.s.set(
