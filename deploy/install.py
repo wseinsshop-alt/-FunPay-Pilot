@@ -50,7 +50,8 @@ def read_config(path):
             raise m.Failure("Для первой установки требуется интерактивный терминал.")
         values = {
             "PILOT_ADMINS": input("Telegram ID администраторов через запятую: "),
-            "PILOT_TOKEN": getpass.getpass("Токен Telegram-бота: "),
+            "PILOT_TOKEN": getpass.getpass("Токен Telegram-бота (ввод скрыт): "),
+            "PILOT_KEY_CHAT": "1",
         }
     try:
         values["PILOT_ADMINS"] = ",".join(map(str, validate_admins(values.get("PILOT_ADMINS", ""))))
@@ -301,8 +302,17 @@ def main():
             if info["username"] != username:
                 raise m.Failure("Не совпало имя Telegram-бота. Проверьте конфигурацию.")
             print(
-                f"[6/6] Зависимости, конфигурация, Telegram, служба и автозапуск проверены.\n"
-                f"Версия {target.version} · {target.commit[:10]}. Откройте @{username} и отправьте /start."
+                "\n[6/6] Установка завершена\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                "  FunPay • Pilot\n"
+                f"  Версия: {target.version}\n"
+                f"  Telegram: @{username}\n"
+                "  Служба: запущена · автозапуск включён\n"
+                "  Офлайн-тесты: пройдены\n"
+                f"  Ввод Golden Key в Telegram: {'доступен' if values['PILOT_KEY_CHAT'] == '1' else 'отключён'}\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"  Откройте @{username} → /start → Настройки → Golden Key\n"
+                "  Локальный ввод через VPS: sudo funpay-pilot-ctl key"
             )
             if not has_avatar:
                 print(
