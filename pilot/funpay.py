@@ -238,6 +238,7 @@ def parse_orders(html):
                 "buyer": value(row, "media-user-name"),
                 "status": status,
                 "price": value(row, "tc-price"),
+                **({"date": date} if (date := value(row, "tc-date-left")) else {}),
             }
         )
     return result
