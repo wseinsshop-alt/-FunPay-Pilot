@@ -90,20 +90,20 @@ class Dialogs:
             if not adapter.permitted():
                 await self.show(
                     uid,
-                    "Не отправляйте ключ. Без подтверждённого разрешения доступно только локальное меню.",
+                    "Ввод ключа пока недоступен: разрешение на чтение аккаунта не подтверждено. Остальные настройки бота доступны.",
                 )
             elif not adapter.chat_input_allowed():
                 await self.show(
                     uid,
-                    "Ввод в Telegram выключен. На VPS включите PILOT_KEY_CHAT=1 в /etc/funpay-pilot/bot.env и перезапустите службу.",
+                    "Ввод ключа через Telegram отключён. Администратор VPS может разрешить его в настройках службы (PILOT_KEY_CHAT).",
                 )
             else:
                 await self.prompt(
                     uid,
                     "gold_key",
-                    "<b>🔑 Введите Golden Key</b>\nОтправьте ключ своего аккаунта одним текстовым сообщением в течение 2 минут. "
-                    "Сначала бот удалит сообщение, затем проверит ключ.\n"
-                    "Чат без сквозного шифрования. Копии могут сохраниться.",
+                    "<b>🔑 Введите Golden Key</b>\nОтправьте новый ключ своего аккаунта одним сообщением. На ввод отводится 2 минуты. "
+                    "Бот сначала попытается удалить сообщение и только затем проверит ключ.\n"
+                    "В чатах ботов нет сквозного шифрования. Даже после удаления могут сохраниться копии. Для отмены нажмите «Назад».",
                     ttl=120,
                 )
         elif t == v.DISCONNECT:
@@ -291,12 +291,12 @@ class Dialogs:
             return
         if kind == "gold_key":
             if not adapter.chat_input_allowed() or s.demo:
-                await self.finish(uid, "Ввод секретов отключён.", "gold")
+                await self.finish(uid, "Ввод ключа отключён. Настройки не изменены.", "gold")
                 return
             try:
                 snap = await asyncio.to_thread(adapter.replace_key, s, t.strip(), prompt.generation)
             except PilotError as exc:
-                await self.show(uid, adapter.key_failure(exc) + " Прежний ключ не изменён.")
+                await self.show(uid, adapter.key_failure(exc) + " Прежний ключ сохранён без изменений.")
                 return
             self.key_changed.set()
             await self.finish(
@@ -543,7 +543,7 @@ class Dialogs:
         elif action == "install":
             target = d["target"]
             if self.targets.get(uid) != target or not updater.installed() or s.demo:
-                raise InputError("Нужна новая проверка версии и установленная служба.")
+                raise InputError("Сначала проверьте версию. Для обновления из Telegram служба обновления должна быть установлена на VPS.")
             result = updater.request_update(target)
             if result:
                 s.set("update_request", result)
