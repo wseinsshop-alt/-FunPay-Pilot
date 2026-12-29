@@ -1,0 +1,30 @@
+[Unit]
+Description=FunPay Pilot Telegram panel
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=funpay-pilot
+Group=funpay-pilot
+WorkingDirectory=/opt/funpay-pilot/current
+EnvironmentFile=/etc/funpay-pilot/bot.env
+Environment=PILOT_DATA=/var/lib/funpay-pilot
+ExecStart=/usr/bin/python3 -m pilot run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=55
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/funpay-pilot
+MemoryMax=350M
+CPUQuota=80%
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

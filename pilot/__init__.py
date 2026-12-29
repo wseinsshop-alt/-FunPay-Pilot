@@ -1,2 +1,2 @@
-"""Независимая панель FunPay • Pilot."""
-VERSION = "1.0.0"
+"""Independent FunPay Pilot panel."""
+VERSION = __version__ = '0.1.0'
