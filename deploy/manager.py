@@ -187,7 +187,7 @@ def installation_config(path, enable_plugins=False):
             "PILOT_TOKEN": token.strip(),
         }
         validate_config(values)
-    print("     Все 6 плагинов доступны. Переключатели находятся в Telegram.")
+    print("     Все 7 плагинов доступны. Переключатели находятся в Telegram.")
     values.update(dict.fromkeys(FEATURES, "1"))
     return values
 

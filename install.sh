@@ -21,7 +21,7 @@ fi
 if [[ "$width" =~ ^[0-9]+$ && "$width" -ge 60 && "$(locale charmap 2>/dev/null)" == UTF-8 ]]; then
     printf '\n  %s╭─────────────────────────────────────────────────────╮%s\n' "$dim" "$reset"
     printf '  %s│%s      ◢◤   %sFunPay Pilot%s                              %s│%s\n' "$dim" "$cyan" "$cyan" "$reset" "$dim" "$reset"
-    printf '  %s│%s   ◢◤ %s◢◤%s   Telegram-бот   ·   6 плагинов             %s│%s\n' "$dim" "$cyan" "$mint" "$reset" "$dim" "$reset"
+    printf '  %s│%s   ◢◤ %s◢◤%s   Telegram-бот   ·   7 плагинов             %s│%s\n' "$dim" "$cyan" "$mint" "$reset" "$dim" "$reset"
     printf '  %s╰─────────────────────────────────────────────────────╯%s\n' "$dim" "$reset"
 else
     printf '\n  %sFunPay Pilot%s  ·  Установка\n' "$cyan" "$reset"

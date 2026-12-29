@@ -16,6 +16,7 @@ from cryptography.fernet import Fernet
 
 from pilot import plugins
 from pilot.bot import Bot
+from pilot.funpay import AccessDenied, RateLimited
 from pilot.permissions import FLAGS
 from pilot.store import Store
 
@@ -119,6 +120,9 @@ class Marketplace:
             return {"content": "<p>" + escape(form["text"]) + "</p>"}
         if path == "/runner/":
             obj = json.loads(form["objects"])[0]
+            if obj["type"] == "orders_counters":
+                assert form["request"] == "false"
+                return {"objects": [obj]}
             if obj["type"] == "chat_bookmarks":
                 obj["data"] = {"html": ""}
                 return {"objects": [obj]}
@@ -187,6 +191,52 @@ class FullSync(unittest.IsolatedAsyncioTestCase):
         self.s.set("next:poll", 0)
         self.assertEqual(await self.bot.refresh_account(check=check), "")
 
+    async def test_online_sleep_interval_and_stop(self):
+        await self.sync(check=True)
+        self.s.set("sleep_override", {"baseline": False, "active": True})
+        plugins.toggle(self.s, "online", True, self.s.snapshot()[2])
+        await self.bot.online_tick()
+        self.assertTrue(self.s.pget("online_last"))
+        with patch.object(self.market, "open") as network:
+            await self.bot.online_tick()
+            self.s.pset("online_due", 0)
+            plugins.toggle(self.s, "online", False, self.s.snapshot()[2])
+            await self.bot.online_tick()
+            network.assert_not_called()
+        self.assertFalse(self.market.writes)
+
+    async def test_online_respects_retry_after_and_denial(self):
+        await self.sync(check=True)
+        plugins.toggle(self.s, "online", True, self.s.snapshot()[2])
+        with patch.object(self.market, "open", side_effect=RateLimited("600")) as network:
+            await self.bot.online_tick()
+            self.assertGreater(self.s.get("rate_until"), time.time() + 590)
+            self.s.pset("online_due", 0)
+            await self.bot.online_tick()
+            network.assert_called_once()
+        self.s.set("rate_until", 0)
+        with patch.object(self.market, "open", side_effect=AccessDenied()) as network:
+            await self.bot.online_tick()
+            self.assertTrue(self.s.pget("denied:online"))
+            self.s.pset("online_due", 0)
+            await self.bot.online_tick()
+            network.assert_called_once()
+
+    async def test_online_rejects_mismatched_response(self):
+        await self.sync(check=True)
+        plugins.toggle(self.s, "online", True, self.s.snapshot()[2])
+        with patch.object(self.market, "response", wraps=self.market.response) as response:
+            await self.bot.online_tick()
+            self.assertTrue(self.s.pget("online_last"))
+            self.s.pset("online_due", 0)
+            response.return_value = {"objects": [{"type": "orders_counters", "id": "900"}]}
+            await self.bot.online_tick()
+            self.assertTrue(self.s.pget("online_error"))
+            self.assertNotIn("online", self.bot.options(11)["active"])
+        self.s.pset("online_due", 0)
+        await self.bot.online_tick()
+        self.assertIn("online", self.bot.options(11)["active"])
+
     async def test_complete_cycle_is_idempotent(self):
         now = int(time.time())
         orders = self.market.sales
@@ -212,7 +262,7 @@ class FullSync(unittest.IsolatedAsyncioTestCase):
         orders["R"].update(status="closed", review={"rating": 5, "reply": None, "hidden": False})
         orders["D"] = sale("D", 10, now - 1)
         await self.sync()
-        self.assertEqual(s.counters(), {**dict.fromkeys(plugins.PLUGINS, 1), "manual": 2})
+        self.assertEqual(s.counters(), {**dict.fromkeys(plugins.PLUGINS.keys() - {"online"}, 1), "manual": 2})
         self.assertIn(("message", "users-10-42", "Заказ #D\nsynthetic-unit"), self.market.writes)
         self.assertIn(("message", "users-7-42", "Проверьте #M"), self.market.writes)
         self.assertIn(("review", "R", "Спасибо, R!"), self.market.writes)

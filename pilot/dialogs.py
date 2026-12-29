@@ -66,7 +66,7 @@ class Dialogs:
                 snap = s.snapshot()[2]
                 for name in plugins.PLUGINS:
                     plugins.toggle(s, name, False, snap)
-            await self.show(uid, "Все шесть плагинов выключены. Настройки, склады и режим сна сохранены.")
+            await self.show(uid, "Все семь плагинов выключены. Настройки, склады и режим сна сохранены.")
             return
         if text == pu.CHECK:
             note = await self.refresh_account(manual=True, check=True)
@@ -365,6 +365,7 @@ class Dialogs:
                 raise InputError("Аккаунт изменился. Начните заново.")
             if d.action == "disconnect":
                 warning = " Сверьте приостановленные лоты вручную." if s.pending_lots() else ""
+                self.presence = None
                 s.disconnect()
                 self.connected = False
                 return "✅ Ключ отключён." + warning
@@ -381,6 +382,7 @@ class Dialogs:
                 return "✅ Счётчики сброшены."
             if d.action == "factory_word":
                 result = await branding.restore(self.api, s)
+                self.presence = None
                 s.factory_reset()
                 self.connected = False
                 self.dialogs.clear()

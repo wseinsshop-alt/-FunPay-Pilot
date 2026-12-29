@@ -30,8 +30,8 @@ class Core(unittest.TestCase):
         self.assertIn("&lt;x&gt;", text)
 
     def test_categories(self):
-        self.assertEqual(len(ui.PLUGINS), 6)
-        self.assertEqual(sum(g == "account" for _, g in ui.PLUGINS.values()), 5)
+        self.assertEqual(len(ui.PLUGINS), 7)
+        self.assertEqual(sum(g == "account" for _, g in ui.PLUGINS.values()), 6)
 
     def test_permission_no_network(self):
         with patch.dict(os.environ, {"PILOT_READ_ALLOWED": "0"}), patch("pilot.connection.FunPayClient") as c:

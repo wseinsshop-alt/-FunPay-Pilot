@@ -3,6 +3,7 @@
 import os
 
 FLAGS = {
+    "online": "PILOT_READ_ALLOWED",
     "read": "PILOT_READ_ALLOWED",
     "raise": "PILOT_RAISE_ALLOWED",
     "sleep": "PILOT_SLEEP_LOTS_ALLOWED",

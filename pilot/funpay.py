@@ -560,6 +560,30 @@ class FunPayClient:
         )
         return orders
 
+    def keep_online(self):
+        """Refresh presence through a read-only account counter subscription."""
+        if not self.account or not self.csrf:
+            raise PilotError("Сеанс не подтверждён.")
+        uid = str(self.account["id"])
+        obj = {"type": "orders_counters", "id": uid, "tag": secrets.token_hex(8), "data": False}
+        raw = self._request(
+            "/runner/",
+            {"objects": json.dumps([obj]), "request": "false", "csrf_token": self.csrf},
+            permission="online",
+        )
+        try:
+            reply = json.loads(raw)
+            if not reply.get("error") and any(
+                item.get("type") == "orders_counters"
+                and str(item.get("id")) == uid
+                and not item.get("error")
+                for item in reply["objects"]
+            ):
+                return
+        except (TypeError, ValueError, KeyError, AttributeError):
+            pass
+        raise PilotError("FunPay не подтвердил связь.")
+
     def chats(self):
         if self.account is None:
             self.profile()

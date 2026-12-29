@@ -32,6 +32,7 @@ STATES = {
     "rejected": "отклонено",
 }
 DESCRIPTIONS = {
+    "online": "Поддерживает сеанс FunPay раз в минуту, пока бот запущен. Работает и в спящем режиме.",
     "raise": "Только собственные активные лоты. Срок ожидания площадки имеет приоритет. Во сне поднятие приостанавливается.",
     "review": "Ответ по оценке на новый отзыв покупателя. Уже опубликованные ответы сохраняются.",
     "reminder": "Пишет покупателю в чат заказа после подтверждённой выдачи. При споре, отмене или завершении отправка блокируется.",
@@ -110,6 +111,12 @@ def plugin(page, opts):
         lines.append(f"Складов · {len(depots)}   Остаток · {sum(d['available'] for d in depots)}")
         lines.append(f"Привязано лотов · {len(opts.get('bindings', {}))}")
         rows.extend([[nav(WAREHOUSES), nav(MY_LOTS)], [nav(RESOLVE)]])
+    if page == "online":
+        if last := opts.get("online_last"):
+            lines.append("Последняя связь · " + datetime.fromtimestamp(last, MSK).strftime("%d.%m %H:%M:%S МСК"))
+        elif enabled:
+            lines.append("Ожидаю первый ответ FunPay.")
+        return "\n".join(lines), rows + [[nav(BACK)]]
     lines.append("Подтверждённых операций · " + str(opts.get("counters", {}).get(page, 0)))
     rows.append([nav(HISTORY), nav(BACK)])
     return "\n".join(lines), rows

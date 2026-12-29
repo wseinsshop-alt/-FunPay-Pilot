@@ -62,6 +62,7 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
         self.s.connect(0, SECRET, snap)
         self.b.connected = True
         config = {
+            "online": [],
             "raise": [pu.INTERVAL, "4ч"],
             "review": ["5 ⭐", "Спасибо за отзыв о заказе {order_id}!"],
             "reminder": [pu.INTERVAL, "2ч", pu.LIMIT, "3", pu.TEMPLATE, "Проверьте заказ #{order_id}"],
@@ -93,15 +94,16 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
                 await self.press(ui.CONFIRM)
                 self.assertTrue(self.s.enabled(name))
                 self.assertIn("Работает", self.b.render(1)[0])
-                await self.press(pu.HISTORY)
-                self.assertEqual(self.b.pages[1], "history")
-                await self.press(ui.BACK)
+                if name != "online":
+                    await self.press(pu.HISTORY)
+                    self.assertEqual(self.b.pages[1], "history")
+                    await self.press(ui.BACK)
                 self.assertEqual(self.b.pages[1], name)
                 await self.press(pu.DISABLE)
                 self.assertFalse(self.s.enabled(name))
                 await self.press(pu.ENABLE)
                 await self.press(ui.CONFIRM)
-        self.assertIn("Активные плагины: 6", await self.press("/start"))
+        self.assertIn("Активные плагины: 7", await self.press("/start"))
         reopened = Store(self.root / "db", self.s.key)
         bot = Bot(self.api, reopened, [1])
         bot.connected = True

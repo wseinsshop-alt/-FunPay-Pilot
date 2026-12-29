@@ -17,6 +17,7 @@ from .permissions import FLAGS, permitted
 from .settings import sleeping
 
 PLUGINS = {
+    "online": ("🌐 Вечно онлайн", "account"),
     "raise": ("🚀 Автоподнятие лотов", "account"),
     "review": ("⭐ Автоответ на отзывы", "account"),
     "reminder": ("⏳ Автонапоминание", "account"),
@@ -168,6 +169,8 @@ def pause_reason(store, plugin, snap, connected):
         return "Действует ограничение FunPay. Проверка возобновится автоматически."
     if not connected or store.get("blocked") == store.snapshot()[0]:
         return "Проверьте подключение в разделе «Настройки → Golden Key»."
+    if plugin == "online" and store.pget("online_error"):
+        return "FunPay не подтвердил связь. Бот повторит проверку автоматически."
     if plugin == "raise":
         if current_sleep(store):
             return "Поднятие возобновится после выхода из спящего режима."
@@ -208,6 +211,9 @@ def toggle(store, plugin, enabled, snap, now=None):
         if store.enabled(plugin) == enabled:
             return
         store.pset("enabled:" + plugin, enabled)
+        if plugin == "online":
+            store.pset("online_error", False)
+            store.pset("online_last", None)
         store.pset("config_epoch", store.pget("config_epoch", 0) + 1)
         if enabled:
             store.pset("enabled_at:" + plugin, int(time.time() if now is None else now))
@@ -244,6 +250,7 @@ def options(store, snap, connected):
         due = [store.pget("raise_due:" + sec, 0) for sec in set(listed.values()) - unknown.keys()]
         return {
             "enabled": enabled,
+            "online_last": store.pget("online_last"),
             "unknown_raise": unknown,
             "unknown_sleep": unresolved(store, "sleep"),
             "listed": listed,

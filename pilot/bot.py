@@ -28,6 +28,7 @@ class Bot(Dialogs):
         self.offsets = {}
         self.lot_parents = {}
         self.connected = False
+        self.presence = None
         self.refresh_lock = asyncio.Lock()
         self.version_lock = asyncio.Lock()
         self.locks = {uid: asyncio.Lock() for uid in admins}
@@ -359,6 +360,7 @@ class Bot(Dialogs):
                 snap = await asyncio.to_thread(connection.fetch, candidate, include_events=True)
                 if not self.store.connect(dialog.revision, candidate, snap):
                     raise InputError("Настройки изменились.")
+                self.presence = None
                 self.store.set("next:poll", int(time.time()) + POLL_INTERVAL)
                 self.connected = True
                 self.pages[uid] = "home"
@@ -409,6 +411,7 @@ class Bot(Dialogs):
                 if not s.observe(revision, snap, self.admins):
                     return "Подключение изменилось."
                 self.connected = True
+                self.presence = (revision, client) if s.enabled("online") else None
             except RateLimited as exc:
                 self.limit(exc)
                 self.failure("system", "FunPay ограничил частоту запросов. Проверки временно отложены.")
@@ -496,6 +499,69 @@ class Bot(Dialogs):
             else:
                 await asyncio.sleep(2)
 
+    async def online_tick(self):
+        s = self.store
+        if self.refresh_lock.locked() or self.maintenance_busy():
+            return
+        async with self.refresh_lock:
+            rev, configured, snap = s.snapshot()
+            if not (configured and self.connected and permitted("online") and s.enabled("online")):
+                self.presence = None
+                return
+            if (
+                s.get("blocked") == rev
+                or s.pget("denied:online")
+                or max(s.get("rate_until", 0), s.pget("online_due", 0)) > time.time()
+            ):
+                return
+            epoch = s.pget("config_epoch", 0)
+
+            def allowed(action):
+                with s.tx(False):
+                    return (
+                        action == "online"
+                        and s.snapshot()[:2] == (rev, True)
+                        and s.enabled("online")
+                        and s.pget("config_epoch", 0) == epoch
+                        and s.get("blocked") != rev
+                        and s.get("rate_until", 0) <= time.time()
+                        and not self.maintenance_busy()
+                    )
+
+            s.pset("online_due", int(time.time()) + 60)
+            try:
+                if not self.presence or self.presence[0] != rev:
+                    client = FunPayClient(s.read()[1], "FunPay-Pilot")
+                    profile = await asyncio.to_thread(client.profile)
+                    if profile["id"] != snap["id"]:
+                        raise AccessDenied()
+                    self.presence = (rev, client)
+                client = self.presence[1]
+                client.write_guard = allowed
+                await asyncio.to_thread(client.keep_online)
+                if allowed("online"):
+                    s.pset("online_last", int(time.time()))
+                    s.pset("online_error", False)
+                else:
+                    self.presence = None
+            except RateLimited as exc:
+                self.limit(exc)
+            except (AccessDenied, SessionMissing):
+                self.presence = None
+                s.pset("denied:online", True)
+                s.enqueue([("plugins", "Вечно онлайн остановлен. Проверьте подключение FunPay.")], self.admins)
+            except PermissionError:
+                self.presence = None
+            except PilotError:
+                self.presence = None
+                if s.enabled("online"):
+                    s.pset("online_error", True)
+
+    async def online_loop(self):
+        while True:
+            await self.online_tick()
+            await asyncio.sleep(10)
+
     async def monitor(self):
         while True:
             if not self.maintenance_busy():
@@ -558,7 +624,8 @@ class Bot(Dialogs):
         while directory and (directory.parent / "hold").exists():
             await asyncio.sleep(0.25)
         self.sync_maintenance()
-        tasks = [asyncio.create_task(f()) for f in (self.monitor, self.settings_loop, self.notice_loop)]
+        loops = (self.monitor, self.settings_loop, self.notice_loop, self.online_loop)
+        tasks = [asyncio.create_task(f()) for f in loops]
         try:
             while True:
                 try:
