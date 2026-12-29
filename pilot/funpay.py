@@ -137,32 +137,87 @@ def parse_account(html):
     }, str(data.get("csrf-token") or "")
 
 
-def parse_account_details(payload, expected_id):
-    """Parse only values explicitly supplied by the account response."""
+def parse_api_account(payload):
+    """Validate the account response before trusting any financial fields."""
     try:
         envelope = json.loads(payload)
+        if not isinstance(envelope, dict) or envelope.get("status") != "SUCCESS":
+            raise ValueError
         data = envelope["data"]
-        if envelope.get("status") != "SUCCESS" or int(data["user_id"]) != expected_id:
-            return {}
+        if not isinstance(data, dict):
+            raise ValueError
+        raw_id = data["user_id"]
+        username = data["username"]
+        if type(raw_id) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", str(raw_id)):
+            raise ValueError
+        if not isinstance(username, str) or not username.strip() or len(username) > 80 or not username.isprintable():
+            raise ValueError
         if data.get("banned"):
-            return {}
+            raise AccessDenied("Аккаунт ограничен площадкой.")
+        return data, {"id": int(raw_id), "username": username}
     except (ValueError, KeyError, TypeError, AttributeError):
-        return {}
-    code = str(data.get("currency") or "").upper()
-    code = {"₽": "RUB", "$": "USD", "€": "EUR"}.get(code, code)
-    if code not in ("RUB", "USD", "EUR"):
-        return {}
-    result = {"currency": code}
+        raise ProfileError("FunPay не подтвердил профиль.") from None
+
+
+def decimal_amount(raw):
+    if raw is None or isinstance(raw, bool):
+        return None
     try:
-        raw = data["balances"][code]["amount"]
-        if raw is not None and not isinstance(raw, bool):
-            amount = Decimal(str(raw))
-            if amount.is_finite() and 0 <= amount <= Decimal("1e15") and amount.as_tuple().exponent >= -8:
-                # Never turn a small, explicitly non-zero value into a confirmed zero.
-                digits = max(2, -amount.as_tuple().exponent)
-                result["balance"] = f"{amount:.{digits}f} {code}"
-    except (KeyError, TypeError, InvalidOperation, ValueError):
+        amount = Decimal(str(raw))
+        if amount.is_finite() and 0 <= amount <= Decimal("1e15") and -8 <= amount.as_tuple().exponent <= 15:
+            return format(amount, "f")
+    except (InvalidOperation, ValueError, TypeError):
         pass
+    return None
+
+
+def currency_code(value):
+    code = str(value or "").upper()
+    return {"₽": "RUB", "$": "USD", "€": "EUR"}.get(code, code)
+
+
+def parse_account_details(payload, expected_id):
+    """Amounts are grouped by currency; missing values are not zero."""
+    data, profile = parse_api_account(payload)
+    if profile["id"] != expected_id:
+        raise ProfileError("ID профиля не совпадает.")
+    totals = {}
+    balances = data.get("balances")
+    if isinstance(balances, dict):
+        for code in ("RUB", "USD", "EUR"):
+            entry = balances.get(code)
+            raw = entry.get("amount") if isinstance(entry, dict) else None
+            if (amount := decimal_amount(raw)) is not None:
+                totals[code] = amount
+    result = {}
+    currency = currency_code(data.get("currency"))
+    if currency in {"RUB", "USD", "EUR"}:
+        result["currency"] = currency
+    if totals:
+        result["balances"] = totals
+        if currency in totals:
+            result["balance"] = totals[currency] + " " + currency
+    return result
+
+
+def parse_lot_balance(html, expected_id):
+    """A read-only offer page may expose available and total balance separately."""
+    profile, _ = parse_account(html)
+    if profile["id"] != expected_id:
+        raise ProfileError("ID профиля не совпадает.")
+    root = Document(html).root
+    methods = [node for node in root.find(tag="select") if node.attrs.get("name") == "method"]
+    if len(methods) != 1:
+        return {}
+    attrs = methods[0].attrs
+    result = {}
+    for field, prefix in (("balances", "data-balance-total-"), ("available_balances", "data-balance-")):
+        values = {}
+        for code in ("RUB", "USD", "EUR"):
+            if (amount := decimal_amount(attrs.get(prefix + code.lower()))) is not None:
+                values[code] = amount
+        if values:
+            result[field] = values
     return result
 
 
@@ -297,10 +352,11 @@ class FunPayClient:
         self.agent = user_agent
         self.account = None
         self.csrf = ""
+        self._profile_payload = None
 
     def _request(self, path, form=None):
         if path not in ("/", "/orders/trade", "/runner/", "/api/account/get") and not re.fullmatch(
-            r"/users/\d+/", path
+            r"(?:/users/\d+/|/lots/offer\?id=[1-9]\d{0,14})", path
         ):
             raise PilotError("Неизвестный маршрут.")
         headers = {"User-Agent": self.agent, "Accept": "text/html,application/json"}
@@ -333,13 +389,35 @@ class FunPayClient:
         return body.decode("utf-8", errors="replace")
 
     def profile(self):
-        self.account, self.csrf = parse_account(self._request("/"))
-        return self.account
+        self._profile_payload = None
+        try:
+            payload = self._request("/api/account/get")
+        except ResponseError as exc:
+            if exc.status not in (404, 405):
+                raise
+            # Compatibility only; refused/limited requests never fall back.
+            self.account, self.csrf = parse_account(self._request("/"))
+            return self.account
+        data, profile = parse_api_account(payload)
+        self.account = profile
+        session = data.get("session")
+        self.csrf = str(session.get("csrf_token") or "") if isinstance(session, dict) else ""
+        self._profile_payload = payload
+        return profile
 
     def details(self):
         if self.account is None:
             self.profile()
-        return parse_account_details(self._request("/api/account/get"), self.account["id"])
+        if self._profile_payload is None:
+            return {}
+        return parse_account_details(self._profile_payload, self.account["id"])
+
+    def lot_balance(self, lot_id):
+        if not re.fullmatch(r"[1-9]\d{0,14}", str(lot_id)):
+            raise ValueError("Неверный ID лота.")
+        if self.account is None:
+            self.profile()
+        return parse_lot_balance(self._request("/lots/offer?id=" + str(lot_id)), self.account["id"])
 
     def rating(self):
         if self.account is None:
