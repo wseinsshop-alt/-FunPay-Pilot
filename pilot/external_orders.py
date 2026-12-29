@@ -3,6 +3,7 @@
 Only explicitly delivered, still-paid seller orders are eligible. No automatic
 retry after an ambiguous response. No balance, refund or lot mutation here.
 """
+import http.cookiejar
 import json
 import os
 import re
@@ -11,7 +12,7 @@ from datetime import datetime
 from html import escape
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from .funpay import BASE, AccessDenied, Document, NoRedirect, PilotError
 from .store import MSK
@@ -114,8 +115,16 @@ def send_ticket(client, key, order_id, text):
     if not allowed("support") or not ORDER_ID.fullmatch(order_id):
         raise PilotError("Отправка не разрешена.")
     # Exact support origin only, no redirect, no shared session with other hosts.
-    opener = build_opener(NoRedirect())
-    headers = {"User-Agent": client.agent, "Cookie": "golden_key=" + key}
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+        raise PilotError("Неверная сессия.")
+    jar = http.cookiejar.CookieJar()
+    for name, value in (("golden_key", key), ("cookie_prefs", "1")):
+        jar.set_cookie(http.cookiejar.Cookie(
+            0, name, value, None, False, "support.funpay.com", False, False, "/",
+            True, True, None, True, None, None, {}, False,
+        ))
+    opener = build_opener(NoRedirect(), HTTPCookieProcessor(jar))
+    headers = {"User-Agent": client.agent}
     home = Document(request(opener, SUPPORT, "/", headers=headers)).root.first(tag="body")
     try:
         csrf = json.loads(home.attrs["data-app-config"])["csrfToken"]
@@ -159,7 +168,7 @@ def send_ticket(client, key, order_id, text):
 def process_one(store, client, key, generation, now=None):
     """Run at most one external attempt per monitor cycle, with durable claim."""
     now = int(time.time() if now is None else now)
-    if store.demo or not any(allowed(p) for p in LIMITS):
+    if store.demo or store.get("external_paused", False) or not any(allowed(p) for p in LIMITS):
         return False
     if store.get("generation", 0) != generation or store.get("sleep", False):
         return False
