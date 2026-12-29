@@ -35,6 +35,7 @@ TABLES = (
 GLOBAL_KEYS = {
     "telegram_offset",
     "funpay_key_cipher",
+    "funpay_pending_key_cipher",
     "funpay_live",
     "account_id",
     "generation",
