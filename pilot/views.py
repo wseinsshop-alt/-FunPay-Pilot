@@ -57,7 +57,7 @@ STATUS = {
     "cancelled": "отменено",
     "open": "открыто",
     "closed": "закрыто",
-    "draft": "черновик",
+    "draft": "ожидает действий администратора",
 }
 
 PAGES = {
@@ -244,7 +244,7 @@ def plugin_page(s, page):
         with s.tx() as c:
             waiting = c.execute("""SELECT count(*) FROM tasks t WHERE plugin='reminder' AND state='pending'
                             AND NOT EXISTS(SELECT 1 FROM notices WHERE task=t.id)""").fetchone()[0]
-        text += f"├ Интервал: {str(interval) + ' мин.' if interval else '(не настроен)'}\n├ Ожидают подтверждения: {waiting}\n"
+        text += f"├ Интервал: {str(interval) + ' мин.' if interval else '(не настроен)'}\n├ Ожидают отправки покупателю: {waiting}\n"
         rows.extend([[nav("🕒 Настроить интервал")], [nav("📝 Шаблон напоминания")]])
     elif page == "support":
         interval = s.get("support_interval")
@@ -333,7 +333,7 @@ def list_page(s, page, index):
     if page == "tickets":
         opened = sum(r["status"] == "open" for r in items)
         closed = sum(r["status"] == "closed" for r in items)
-        text += f"Открыто {opened} · закрыто {closed} · всего {opened + closed}\nЧерновики не отправлены.\n"
+        text += f"Открыто {opened} · закрыто {closed} · всего {opened + closed}\nУведомления поступают администраторам. Номера обращений в поддержку отмечаются вручную.\n"
     if page == "stocks":
         text += "Создайте склад, указав название, и загрузите TXT-файл. Одна строка — один разрешённый код.\n"
     if page == "bindings":
