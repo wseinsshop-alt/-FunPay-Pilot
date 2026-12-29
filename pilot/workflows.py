@@ -181,9 +181,9 @@ class Engine:
                 if c.execute("SELECT 1 FROM tickets WHERE order_id=?", (order,)).fetchone():
                     continue
                 message = (
-                    f"🎫 Требуется внимание администратора\nЗаказ #{order}\n"
-                    "После отметки доставки истекло время ожидания подтверждения.\n"
-                    "Проверьте статус заказа на FunPay и при необходимости обратитесь в поддержку."
+                    f"Здравствуйте! Прошу проверить заказ #{order}. "
+                    "Товар отмечен как выданный, но подтверждение ещё не поступило. "
+                    "Пожалуйста, проверьте выполнение заказа и подтвердите его, если условия выполнены."
                 )
             else:
                 template = self.s.get("reminder_template")
@@ -270,9 +270,9 @@ class Engine:
             c.execute(
                 "UPDATE tasks SET message=? WHERE id=?",
                 (
-                    f"🎫 Требуется внимание администратора\nЗаказ #{order}\n"
-                    "После отметки доставки истекло время ожидания подтверждения.\n"
-                    "Проверьте статус заказа на FunPay и при необходимости обратитесь в поддержку.",
+                    f"Здравствуйте! Прошу проверить заказ #{order}. "
+                    "Товар отмечен как выданный, но подтверждение ещё не поступило. "
+                    "Пожалуйста, проверьте выполнение заказа и подтвердите его, если условия выполнены.",
                     row[0],
                 ),
             )
@@ -317,7 +317,8 @@ class Engine:
             paused = self.s.get("sleep", False)
             active = [
                 p for p in PLUGINS
-                if p != "reminder" and self.s.enabled(p) and (not paused or p in ("delivery", "payout"))
+                if p not in {"reminder", "support"} and self.s.enabled(p)
+                and (not paused or p in ("delivery", "payout"))
             ]
             active.append("sleep")
             params = ",".join("?" for _ in active)
