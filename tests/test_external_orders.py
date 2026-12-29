@@ -28,6 +28,8 @@ class ExternalOrdersTests(unittest.TestCase):
 
     def task(self, plugin, order="A1"):
         self.s.toggle(plugin)
+        if plugin == "reminder":
+            self.s.set("reminder_template", "test")
         with patch("pilot.store.time.time", return_value=self.now - 90000):
             self.s.put_event("delivered:" + order, "delivered", {"order_id": order})
         self.s.queue(plugin + ":" + order, plugin, self.now - 5, "test")
@@ -49,7 +51,7 @@ class ExternalOrdersTests(unittest.TestCase):
         ):
             self.assertTrue(process_one(self.s, self.client, "fixture", 0, self.now))
             self.assertFalse(process_one(self.s, self.client, "fixture", 0, self.now))
-            send.assert_called_once_with(self.client, "users-42-10", "test")
+            send.assert_called_once_with(self.client, "users-42-10", "Заказ #A1\ntest")
         self.assertEqual(self.s.tasks()[0]["state"], "done")
         self.assertEqual(self.s.stats("reminder", self.now), (1, 1))
 
@@ -89,3 +91,17 @@ class ExternalOrdersTests(unittest.TestCase):
             request.return_value = json.dumps({"status": "SUCCESS", "data": {"A1": item}})
             with self.assertRaises(PilotError):
                 read_order(self.client, "A1")
+
+    def test_support_success_has_real_ticket_id(self):
+        self.task("support")
+        with (
+            patch.dict(os.environ, self.flags),
+            patch("pilot.external_orders.read_order", return_value=("paid", "users-42-10")),
+            patch("pilot.external_orders.send_ticket", return_value="1234") as send,
+        ):
+            self.assertTrue(process_one(self.s, self.client, "fixture", 0, self.now))
+            self.assertFalse(process_one(self.s, self.client, "fixture", 0, self.now))
+            send.assert_called_once()
+            self.assertIn("#A1", send.call_args.args[-1])
+        self.assertEqual(self.s.tickets()[0]["external_id"], "1234")
+        self.assertEqual(self.s.tickets()[0]["status"], "open")
