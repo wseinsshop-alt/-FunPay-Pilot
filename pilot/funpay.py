@@ -1,20 +1,17 @@
-"""Read-only account transport retained from the previous Pilot implementation."""
+"""Allowlisted marketplace transport. No redirects, retries, or secrets in diagnostics."""
 
 from __future__ import annotations
 
-import argparse
-import getpass
 import http.cookiejar
 import json
-import os
 import re
 import secrets
-import sys
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
-from pathlib import Path
+from http.client import HTTPException
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import (
@@ -50,6 +47,19 @@ class SessionMissing(PilotError):
 
 class TemporaryError(PilotError):
     """Network disruption, distinct from an access denial or an invalid session."""
+
+
+class RateLimited(PilotError):
+    def __init__(self, value=None):
+        try:
+            delay = int(value)
+        except (ValueError, TypeError):
+            try:
+                delay = int(parsedate_to_datetime(value).timestamp() - time.time()) + 1
+            except (TypeError, ValueError, OverflowError, AttributeError):
+                delay = 900
+        self.retry_after = max(120, delay)
+        super().__init__("Лимит запросов FunPay.")
 
 
 class AccessDenied(PilotError):
@@ -150,7 +160,12 @@ def parse_api_account(payload):
         username = data["username"]
         if type(raw_id) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", str(raw_id)):
             raise ValueError
-        if not isinstance(username, str) or not username.strip() or len(username) > 80 or not username.isprintable():
+        if (
+            not isinstance(username, str)
+            or not username.strip()
+            or len(username) > 80
+            or not username.isprintable()
+        ):
             raise ValueError
         if data.get("banned"):
             raise AccessDenied("Аккаунт ограничен площадкой.")
@@ -193,6 +208,15 @@ def parse_account_details(payload, expected_id):
     currency = currency_code(data.get("currency"))
     if currency in {"RUB", "USD", "EUR"}:
         result["currency"] = currency
+    deal = data.get("deal")
+    if isinstance(deal, dict) and isinstance(deal.get("balances"), dict):
+        held = {}
+        for code in ("RUB", "USD", "EUR"):
+            entry = deal["balances"].get(code)
+            if isinstance(entry, dict) and (amount := decimal_amount(entry.get("amount"))) is not None:
+                held[code] = amount
+        if held:
+            result["deal_balances"] = held
     if totals:
         result["balances"] = totals
         if currency in totals:
@@ -211,13 +235,13 @@ def parse_lot_balance(html, expected_id):
         return {}
     attrs = methods[0].attrs
     result = {}
-    for field, prefix in (("balances", "data-balance-total-"), ("available_balances", "data-balance-")):
+    for output_name, prefix in (("balances", "data-balance-total-"), ("available_balances", "data-balance-")):
         values = {}
         for code in ("RUB", "USD", "EUR"):
             if (amount := decimal_amount(attrs.get(prefix + code.lower()))) is not None:
                 values[code] = amount
         if values:
-            result[field] = values
+            result[output_name] = values
     return result
 
 
@@ -273,19 +297,25 @@ def order_counts(orders):
 
 
 def parse_orders(html):
-    root = Document(html).root
+    root = Document(html).root if isinstance(html, str) else html
     result = []
     for row in root.find(cls="tc-item"):
         order_id = value(row, "tc-order").lstrip("#").strip()
-        if not order_id:
+        if not re.fullmatch(r"[a-zA-Z0-9]{1,32}", order_id):
             continue
         desc = row.first(cls="order-desc")
         title = desc.first(tag="div") if desc else None
         status = value(row, "tc-status")
-        if row.has("warning"):
-            status = "refunded"
-        elif row.has("info"):
-            status = "paid"
+        if status.casefold() in {"спор", "disputed", "dispute", "арбитраж", "arbitration"}:
+            status = "disputed"
+        else:
+            style = row.first(cls="tc-status")
+            if row.has("warning") or (style and style.has("text-warning")):
+                status = "refunded"
+            elif row.has("info") or (style and style.has("text-primary")):
+                status = "paid"
+            elif style and style.has("text-success"):
+                status = "closed"
         result.append(
             {
                 "id": order_id,
@@ -293,6 +323,7 @@ def parse_orders(html):
                 "buyer": value(row, "media-user-name"),
                 "status": status,
                 "price": value(row, "tc-price"),
+                "date_text": value(row, "tc-date-time"),
                 **({"date": date} if (date := value(row, "tc-date-left")) else {}),
             }
         )
@@ -311,6 +342,7 @@ def parse_chats(html):
                     "user": value(row, "media-user-name"),
                     "message": value(row, "contact-item-message"),
                     "time": value(row, "contact-item-time"),
+                    "last_id": row.attrs.get("data-node-msg"),
                     "unread": row.has("unread"),
                 }
             )
@@ -353,36 +385,82 @@ class FunPayClient:
         self.account = None
         self.csrf = ""
         self._profile_payload = None
+        self.orders_confirmed = False
+        self.more_sales = True
+        self._last_request = 0
+        self.write_guard = None
+        self.listed = None
 
-    def _request(self, path, form=None):
-        if path not in ("/", "/orders/trade", "/runner/", "/api/account/get") and not re.fullmatch(
-            r"(?:/users/\d+/|/lots/offer\?id=[1-9]\d{0,14})", path
+    def _request(self, path, form=None, *, json_body=None, permission=None):
+        from .permissions import permitted
+
+        if path not in (
+            "/",
+            "/orders/trade",
+            "/runner/",
+            "/api/account/get",
+            "/api/orders/get",
+            "/api/catalog/get",
+            "/lots/raise",
+            "/lots/offerSave",
+            "/orders/review",
+        ) and not re.fullmatch(
+            r"(?:/users/\d+/|/lots/offer\?id=[1-9]\d{0,14}|/lots/offerEdit\?offer=[1-9]\d{0,18}|/lots/[1-9]\d{0,12}/trade)",
+            path,
         ):
             raise PilotError("Неизвестный маршрут.")
+        if path in {"/lots/raise", "/lots/offerSave", "/orders/review"}:
+            required = {"/lots/raise": "raise", "/lots/offerSave": "sleep", "/orders/review": "review"}[path]
+            if permission != required or not form:
+                raise PermissionError
+        elif path == "/runner/":
+            if not isinstance(form, dict) or (
+                form.get("request") != "false" and permission not in {"reminder", "delivery"}
+            ):
+                raise PermissionError
+        elif form is not None and path != "/orders/trade":
+            raise PermissionError
+        if (json_body is not None) != (path == "/api/orders/get"):
+            raise PermissionError
+        if self._last_request:
+            time.sleep(max(0, 1.0 - time.monotonic() + self._last_request))
+        if permission and (
+            not permitted(permission) or not self.write_guard or not self.write_guard(permission)
+        ):
+            raise PermissionError
+        self._last_request = time.monotonic()
         headers = {"User-Agent": self.agent, "Accept": "text/html,application/json"}
         data = None
-        if form is not None:
-            data = urlencode(form).encode()
+        if json_body is not None:
+            headers.update(
+                {"Content-Type": "application/json", "Accept": "application/json", "Accept-Language": "ru"}
+            )
+            data = json.dumps(json_body).encode()
+        elif form is not None:
+            data = urlencode(form, doseq=True).encode()
             headers.update(
                 {
                     "Content-Type": "application/x-www-form-urlencoded",
                     "X-Requested-With": "XMLHttpRequest",
                     "Origin": BASE,
-                    "Referer": BASE + "/chat/",
+                    "Referer": BASE + ("/chat/" if path == "/runner/" else "/"),
                 }
             )
         try:
             with self.opener.open(Request(BASE + path, data=data, headers=headers), timeout=20) as r:
                 body = r.read(8 * 1024 * 1024 + 1)
         except HTTPError as exc:
-            if exc.code in (401, 403, 429):
+            exc.close()
+            if exc.code == 429:
+                raise RateLimited((exc.headers or {}).get("Retry-After")) from None
+            if exc.code in (401, 403):
                 error = AccessDenied("Чтение отклонено или ограничено.")
                 error.status = exc.code
                 raise error from None
             if 500 <= exc.code < 600:
                 raise TemporaryError("Сервис временно недоступен.") from None
             raise ResponseError(exc.code) from None
-        except (URLError, TimeoutError, OSError):
+        except (URLError, TimeoutError, OSError, HTTPException):
             raise TemporaryError("Ошибка сети FunPay.") from None
         if len(body) > 8 * 1024 * 1024:
             raise ProfileError("Ответ слишком большой.")
@@ -422,17 +500,34 @@ class FunPayClient:
     def rating(self):
         if self.account is None:
             self.profile()
-        return parse_rating(self._request(f"/users/{self.account['id']}/"))
+        html = self._request(f"/users/{self.account['id']}/")
+        current, _ = parse_account(html)
+        if current["id"] != self.account["id"]:
+            raise ProfileError("Чужой профиль.")
+        from .lots import profile_lots
+
+        self.listed = profile_lots(html, current["id"])
+        return parse_rating(html)
 
     def orders(self):
         if self.account is None:
             self.profile()
         html = self._request("/orders/trade")
-        orders = parse_orders(html)
-        if not orders:
-            current, _ = parse_account(html)
-            if current["id"] != self.account["id"]:
-                raise PilotError("Не удалось подтвердить страницу заказов.")
+        profile, _ = parse_account(html)
+        root = Document(html).root
+        header = value(root, "page-header").casefold()
+        if profile["id"] != self.account["id"] or not any(
+            header.startswith(s) for s in ("мои продажи", "my sales", "мої продажі")
+        ):
+            raise ProfileError("Не удалось подтвердить продажи этого профиля.")
+        orders = parse_orders(root)
+        row_count = sum(1 for _ in root.find(cls="tc-item"))
+        if row_count and not orders:
+            raise ProfileError("Изменился формат заказов.")
+        self.orders_confirmed = True
+        self.more_sales = row_count != len(orders) or any(
+            x.attrs.get("name") == "continue" and x.attrs.get("value") for x in root.find(tag="input")
+        )
         return orders
 
     def chats(self):
@@ -457,11 +552,18 @@ class FunPayClient:
                     },
                 )
             )
-            html = reply["objects"][0]["data"]["html"]
+            obj = next(
+                (
+                    x
+                    for x in reply["objects"]
+                    if x.get("type") == "chat_bookmarks"
+                    and str(x.get("id", self.account["id"])) == str(self.account["id"])
+                ),
+                {},
+            )
+            html = obj["data"]["html"]
             if not isinstance(html, str):
                 raise TypeError
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise PilotError("Формат списка чатов изменился или доступ отклонён.") from None
         return parse_chats(html)
-
-

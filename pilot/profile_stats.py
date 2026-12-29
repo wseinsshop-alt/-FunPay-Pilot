@@ -1,5 +1,7 @@
 """Conservative statistics from the loaded sales page, never all-account history."""
+
 import re
+import time
 from decimal import Decimal
 from .funpay import order_counts, decimal_amount
 
@@ -18,10 +20,17 @@ def age(raw):
     if not match:
         return None
     number, unit = int(match[1]), match[2]
-    factor = (1 if unit.startswith(("сек", "sec")) else
-              60 if unit.startswith(("мин", "min")) else
-              3600 if unit.startswith(("час", "hour")) else
-              86400 if unit.startswith(("д", "day")) else 604800)
+    factor = (
+        1
+        if unit.startswith(("сек", "sec"))
+        else 60
+        if unit.startswith(("мин", "min"))
+        else 3600
+        if unit.startswith(("час", "hour"))
+        else 86400
+        if unit.startswith(("д", "day"))
+        else 604800
+    )
     return number * factor, (number + 1) * factor
 
 
@@ -52,7 +61,8 @@ def summarize(orders):
     return result
 
 
-def page_stats(orders):
+def page_stats(orders, now=None):
+    now = time.time() if now is None else now
     grouped = {"completed": [], "cancelled": []}
     seen = set()
     for order in orders:
@@ -69,7 +79,11 @@ def page_stats(orders):
         for name, window in WINDOWS:
             members = []
             for entry in entries:
-                interval = age(entry.get("date"))
+                if type(entry.get("created_at")) is int:
+                    seconds = int(now) - entry["created_at"]
+                    interval = (seconds, seconds + 1) if seconds >= 0 else None
+                else:
+                    interval = age(entry.get("date"))
                 if interval is None or interval[0] < window < interval[1]:
                     break
                 if interval[1] <= window:

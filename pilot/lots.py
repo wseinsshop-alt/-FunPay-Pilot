@@ -1,0 +1,200 @@
+"""Read the seller's common lots. Sleep restores only unchanged, versioned forms."""
+
+import hashlib
+import json
+import re
+import time
+from dataclasses import dataclass, field
+
+from .funpay import Document, PilotError, parse_account
+from .inventory import valid_lot
+from .market import require, result
+
+
+def profile_lots(html, account):
+    root = Document(html).root
+    result = {}
+    for group in root.find(cls="offer"):
+        title = group.first(cls="offer-list-title") or group.first(cls="offer-list-title-container")
+        link = title.first(tag="a") if title else None
+        section = re.fullmatch(
+            r"(?:https://funpay\.com)?/lots/([1-9]\d{0,12})/", link.attrs.get("href", "") if link else ""
+        )
+        if not section:
+            continue
+        for row in group.find(cls="tc-item", tag="a"):
+            lot = re.fullmatch(
+                r"(?:https://funpay\.com)?/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", "")
+            )
+            if not lot or row.has("warning") or str(account) != row.attrs.get("data-user"):
+                continue
+            result[lot[1]] = section[1]
+    return result
+
+
+def seller_page(client, path):
+    html = client._request(path)
+    user, _ = parse_account(html)
+    if user["id"] != client.account["id"]:
+        raise PilotError("Страница принадлежит другому аккаунту.")
+    return Document(html).root
+
+
+def raise_target(client, section, listed):
+    if not re.fullmatch(r"[1-9]\d{0,12}", section):
+        raise PilotError("Неверный ID раздела.")
+    root = seller_page(client, f"/lots/{section}/trade")
+    button = root.first(cls="js-lot-raise")
+    table = root.first(cls="showcase-table")
+    if not button or not table or "disabled" in button.attrs or button.has("disabled"):
+        return None
+    game = button.attrs.get("data-game")
+    if (
+        not game
+        or not re.fullmatch(r"[1-9]\d{0,12}", game)
+        or button.attrs.get("data-node", section) != section
+    ):
+        return None
+    for row in table.find(cls="tc-item", tag="a"):
+        lot = row.attrs.get("data-offer")
+        if not lot:
+            link = re.fullmatch(
+                r"(?:https://funpay\.com)?/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", "")
+            )
+            lot = link[1] if link else None
+        if lot in listed and listed[lot] == section and not row.has("warning"):
+            return game
+    return None
+
+
+@dataclass(frozen=True)
+class LotForm:
+    lot: str
+    active: bool
+    fields: tuple = field(repr=False)
+
+    def fingerprint(self, *, with_version=True):
+        ignore = {"active", "csrf_token"}
+        if not with_version:
+            ignore.update({"version", "revision", "updated_at"})
+        values = [x for x in self.fields if x[0] not in ignore]
+        return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def inspect_lot(client, lot):
+    if not valid_lot(lot):
+        raise PilotError("Неверный ID лота.")
+    root = seller_page(client, f"/lots/offerEdit?offer={lot}")
+    forms = [
+        f
+        for f in root.find(tag="form")
+        if f.attrs.get("action") in {"/lots/offerSave", "https://funpay.com/lots/offerSave"}
+        and f.attrs.get("method", "").lower() == "post"
+    ]
+    if len(forms) != 1:
+        raise PilotError("Не удалось подтвердить форму лота.")
+    fields = []
+    active = None
+    for node in forms[0].find():
+        attrs = node.attrs
+        name = attrs.get("name")
+        if not name or node.tag not in ("input", "textarea", "select") or "disabled" in attrs:
+            continue
+        kind = attrs.get("type", "").lower()
+        if kind in {"submit", "button", "reset", "image"}:
+            continue
+        if kind == "file" or name in {"deleted", "delete"} and attrs.get("value") not in {"", "0"}:
+            raise PilotError("Изменение этой формы небезопасно.")
+        if name == "active":
+            if active is not None or kind != "checkbox" or attrs.get("value", "on") != "on":
+                raise PilotError("Неоднозначный статус лота.")
+            active = "checked" in attrs
+            continue
+        if kind in {"checkbox", "radio"} and "checked" not in attrs:
+            continue
+        if node.tag == "select":
+            choices = [opt for opt in node.find(tag="option") if "disabled" not in opt.attrs]
+            selected = [opt for opt in choices if "selected" in opt.attrs]
+            if not selected and "multiple" not in attrs:
+                selected = choices[:1]
+            fields.extend((name, opt.attrs.get("value", opt.text())) for opt in selected)
+        elif node.tag == "textarea":
+            if any(not isinstance(child, str) for child in node.children):
+                raise PilotError("Не удалось проверить содержимое формы.")
+            fields.append((name, "".join(node.children)))
+        else:
+            fields.append((name, attrs.get("value", "on" if kind == "checkbox" else "")))
+    known = dict(fields)
+    if (
+        active is None
+        or [v for k, v in fields if k == "offer_id"] != [lot]
+        or not known.get("csrf_token")
+        or not any(known.get(k) for k in ("version", "revision", "updated_at"))
+        or any(
+            value and ("secret" in key.lower() or key in ("auto_delivery", "auto")) for key, value in fields
+        )
+    ):
+        raise PilotError("Нет проверяемой версии или лот содержит автовыдачу площадки.")
+    return LotForm(lot, active, tuple(fields))
+
+
+def set_active(client, before, active):
+    require(client, "sleep")
+    if before.active == active:
+        raise PilotError("Лот был изменён вручную.")
+    fields = [*before.fields, ("active", "on" if active else "")]
+    data = result(client._request("/lots/offerSave", fields, permission="sleep"))
+    if data.get("errors") or data.get("error"):
+        raise PilotError("Изменение не подтверждено.")
+    after = inspect_lot(client, before.lot)
+    if after.active != active or after.fingerprint(with_version=False) != before.fingerprint(
+        with_version=False
+    ):
+        raise PilotError("Лот изменился. Нужна ручная сверка.")
+    return after
+
+
+def record_lot(store, lot, state, fingerprint=None):
+    with store.tx() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO sleep_lots VALUES(?,?,?,?,?)",
+            (store.account(), lot, state, fingerprint, int(time.time())),
+        )
+
+
+def sleep_step(store, client, admins, sleeping, listed):
+    """Bound work per tick. The recorded set survives restarts and profile changes."""
+    require(client, "sleep")
+    with store.tx(False) as c:
+        saved = {
+            r["lot"]: r for r in c.execute("SELECT * FROM sleep_lots WHERE account=?", (store.account(),))
+        }
+    if sleeping:
+        todo = next((lot for lot in listed if lot not in saved or saved[lot]["state"] == "restored"), None)
+    else:
+        todo = next((lot for lot, r in saved.items() if r["state"] == "disabled"), None)
+    if not todo:
+        return False
+    before = inspect_lot(client, todo)
+    if sleeping and not before.active:
+        return False
+    if not sleeping and (before.active or before.fingerprint() != saved[todo]["fingerprint"]):
+        record_lot(store, todo, "restored" if before.active else "conflict")
+        store.once(
+            "plugins",
+            f"lot-conflict:{todo}:{saved[todo]['updated']}",
+            f"Лот #{todo} изменён вручную. Pilot не включал его. Проверьте лот.",
+            admins,
+        )
+        return True
+    record_lot(store, todo, "disabling" if sleeping else "restoring")
+    try:
+        after = set_active(client, before, not sleeping)
+    except Exception:
+        record_lot(store, todo, "unknown")
+        raise
+    record_lot(store, todo, "disabled" if sleeping else "restored", after.fingerprint())
+    store.enqueue(
+        [("plugins", f"Лот #{todo} " + ("приостановлен." if sleeping else "восстановлен."))], admins
+    )
+    return True

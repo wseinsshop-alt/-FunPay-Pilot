@@ -171,3 +171,26 @@ class Telegram:
             self.styled_keyboard = False
             return result
 
+    async def download_txt(self, document):
+        if not isinstance(document, dict) or not str(document.get("file_name", "")).lower().endswith(".txt"):
+            raise InputError("Отправьте TXT документом.")
+        size = document.get("file_size")
+        if type(size) is not int or not 1 <= size <= MAX_TXT or not document.get("file_id"):
+            raise InputError("Нужен непустой TXT до 1 МБ.")
+        item = await self.call("getFile", file_id=document["file_id"])
+        path = item.get("file_path") if isinstance(item, dict) else None
+        if not isinstance(path, str) or not re.fullmatch(r"documents/[A-Za-z0-9_-]+\.[Tt][Xx][Tt]", path):
+            raise InputError("Не удалось проверить путь файла в Telegram.")
+
+        def read():
+            try:
+                req = Request(f"https://api.telegram.org/file/bot{self.token}/{path}")
+                with self.opener.open(req, timeout=20) as response:
+                    data = response.read(MAX_TXT + 1)
+            except Exception:
+                raise TelegramError() from None
+            if len(data) != size:
+                raise InputError("Размер документа изменился.")
+            return data
+
+        return await asyncio.to_thread(read)

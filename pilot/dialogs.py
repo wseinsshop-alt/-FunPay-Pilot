@@ -1,0 +1,320 @@
+"""Short-lived administrator prompts. Never persist free text or Telegram documents."""
+
+import asyncio
+import re
+import secrets
+import time
+from dataclasses import dataclass
+from html import escape
+
+from . import branding, plugin_ui as pu, plugins, settings as cfg, ui, update_check
+from .errors import InputError
+from .inventory import valid_order
+from .telegram import TelegramError
+
+
+@dataclass
+class Dialog:
+    action: str
+    prompt: str
+    revision: int
+    expires: float
+    value: object = None
+    mode: str = "confirm"
+
+
+def number(value):
+    if not re.fullmatch(r"[1-9]\d{0,14}", value):
+        raise InputError("Введите числовой номер склада.")
+    return int(value)
+
+
+class Dialogs:
+    async def prompt(self, uid, action, message, value=None, mode="confirm"):
+        self.dialogs[uid] = Dialog(
+            action, message, self.store.snapshot()[0], time.monotonic() + 180, value, mode
+        )
+        await self.show(uid)
+
+    async def plugin_action(self, uid, page, text):
+        s = self.store
+        if text in {pu.PREVIOUS, pu.NEXT}:
+            self.offsets[uid] = max(
+                0, self.offsets.get(uid, 0) + (pu.PAGE_SIZE if text == pu.NEXT else -pu.PAGE_SIZE)
+            )
+        elif text == pu.WAREHOUSES:
+            self.pages[uid] = "warehouses"
+            self.offsets[uid] = 0
+        elif text == pu.HISTORY:
+            self.history[uid] = page
+            self.pages[uid] = "history"
+            self.offsets[uid] = 0
+        elif text in {pu.ENABLE, pu.DISABLE}:
+            if text == pu.ENABLE:
+                await self.prompt(
+                    uid, "enable", f"Включить «{plugins.PLUGINS[page][0]}» для этого аккаунта?", page
+                )
+                return
+            plugins.toggle(s, page, False, s.snapshot()[2])
+        elif text in pu.STARS or text in {pu.INTERVAL, pu.LIMIT, pu.TEMPLATE, pu.THRESHOLD, pu.BALANCE_LOT}:
+            if text == pu.INTERVAL:
+                lo, hi = plugins.INTERVALS[page]
+                field = page + "_interval"
+                msg = f"Интервал в минутах от {lo} до {hi}."
+            elif text == pu.LIMIT:
+                field = "reminder_limit"
+                msg = "Сколько всего напоминаний отправлять по одному заказу? Укажите от 1 до 3."
+            elif text == pu.THRESHOLD:
+                field = "payout_threshold"
+                msg = "Введите сумму и валюту, например 1500 RUB. Поддерживаются RUB, USD, EUR."
+            elif text == pu.BALANCE_LOT:
+                field = "balance_lot"
+                msg = "ID существующего лота для чтения доступного баланса. Покупки не выполняются."
+            else:
+                field = pu.STARS.get(text, "reminder_template")
+                msg = f"Введите текст для «{text}». Можно использовать {{order_id}}."
+                if text in pu.STARS:
+                    msg += " Чтобы очистить шаблон, отправьте знак «-»."
+            await self.prompt(uid, "option", msg, field, "text")
+            return
+        elif text in {
+            pu.ADD_DEPOT,
+            pu.UPLOAD,
+            pu.RENAME,
+            pu.DELETE,
+            pu.BIND,
+            pu.UNBIND,
+            pu.RESOLVE,
+            pu.DELIVERED,
+        }:
+            msg = {
+                pu.ADD_DEPOT: "Введите название склада.",
+                pu.UPLOAD: "Укажите номер склада для загрузки TXT.",
+                pu.RENAME: "Введите номер склада и новое название через пробел.",
+                pu.DELETE: "Введите номер склада для удаления.",
+                pu.BIND: "Введите номер склада и ID собственного лота через пробел.",
+                pu.UNBIND: "Введите номер склада и ID лота через пробел.",
+                pu.RESOLVE: "Введите ID заказа из истории с пометкой «нужна сверка». Сначала проверьте отправку в чате покупателя.",
+                pu.DELIVERED: "Введите ID оплаченного заказа, по которому вы полностью выдали товар вручную.",
+            }[text]
+            await self.prompt(uid, "edit", msg, text, "text")
+            return
+        else:
+            raise InputError("Откройте раздел заново.")
+        await self.show(uid)
+
+    async def edit(self, uid, kind, text):
+        s = self.store
+        if kind == pu.ADD_DEPOT:
+            w = s.warehouse(text)
+            return f"Создан склад №{w}."
+        if kind in (pu.DELIVERED, pu.RESOLVE):
+            oid = text.strip().removeprefix("#").upper()
+            if not valid_order(oid):
+                raise InputError("Введите ID заказа.")
+            if kind == pu.DELIVERED:
+                await self.prompt(
+                    uid,
+                    "delivered",
+                    f"Заказ #{oid} действительно выдан полностью? После отметки возможны напоминания и обращения.",
+                    oid,
+                )
+            else:
+                with s.tx(False) as c:
+                    row = c.execute(
+                        """SELECT 1 FROM operations WHERE plugin='delivery' AND subject=?
+                                   AND account=? AND state='unknown'""",
+                        (oid, s.account()),
+                    ).fetchone()
+                if not row:
+                    raise InputError("Не найден заказ с неизвестным результатом.")
+                await self.prompt(
+                    uid,
+                    "settle",
+                    f"Заказ #{oid}. После сверки подтвердите фактическую выдачу или спишите резерв. "
+                    "Товары не вернутся в продажу. Повторной отправки не будет.",
+                    oid,
+                    "settle",
+                )
+            return None
+        parts = text.strip().split(maxsplit=1)
+        if not parts:
+            raise InputError("Укажите склад.")
+        w = number(parts[0])
+        entry = next((x for x in s.warehouses() if x["id"] == w), None)
+        if not entry:
+            raise InputError("Склад не найден.")
+        if kind == pu.UPLOAD:
+            await self.prompt(
+                uid,
+                "txt",
+                f"Склад №{w}. Пришлите TXT в UTF-8 документом, до 1 МБ. "
+                "Одна строка — один законный цифровой товар без учётных данных. "
+                "Загружайте только товары, не требующие дополнительных услуг. Telegram может сохранить копию файла.",
+                w,
+                "file",
+            )
+            return None
+        if kind == pu.DELETE:
+            await self.prompt(
+                uid,
+                "delete_depot",
+                f"Удалить склад №{w} «{escape(entry['name'])}», "
+                f"его привязки и {entry['available']} оставшихся товаров?",
+                entry,
+            )
+            return None
+        if len(parts) != 2:
+            raise InputError("Укажите второе значение через пробел.")
+        if kind == pu.RENAME:
+            s.rename(w, parts[1])
+            return "Название склада изменено."
+        lot = parts[1].removeprefix("#")
+        if kind == pu.BIND:
+            s.bind(lot, w)
+            return "Лот привязан. Перед выдачей проверяются продавец, лот, оплата и чат."
+        if kind == pu.UNBIND:
+            s.unbind(lot, w)
+            return "Привязка удалена."
+        raise InputError("Действие недоступно.")
+
+    async def dialog_input(self, uid, m):
+        d = self.dialogs[uid]
+        text = m.get("text") or ""
+        deleted = await self.delete(uid, m.get("message_id"))
+        if text in {ui.BACK, ui.CANCEL, "/start", "/cancel"} or time.monotonic() > d.expires:
+            self.dialogs.pop(uid, None)
+            if text == "/start":
+                self.pages[uid] = "home"
+            await self.show(uid)
+            return
+        if self.store.snapshot()[0] != d.revision:
+            self.dialogs.pop(uid, None)
+            await self.show(uid, "Аккаунт изменился. Откройте раздел заново.")
+            return
+        try:
+            if d.action == "key":
+                if not deleted:
+                    raise InputError("Сообщение не удалось удалить. Удалите его вручную. Ключ не обработан.")
+                await self.replace_key(uid, d, text)
+                return
+            if d.action == "txt":
+                if not deleted:
+                    raise InputError("Не удалось удалить документ. Удалите его вручную. Импорт отменён.")
+                try:
+                    data = await self.api.download_txt(m.get("document"))
+                except TelegramError:
+                    raise InputError("Не удалось получить документ из Telegram.") from None
+                added, dups = await asyncio.to_thread(
+                    self.store.import_codes, d.value, data, revision=d.revision
+                )
+                note = f"Добавлено товаров · {added}. Пропущено повторов · {dups}."
+            elif d.mode == "text":
+                if not text:
+                    raise InputError("Нужно текстовое сообщение.")
+                if d.action == "edit":
+                    note = await self.edit(uid, d.value, text)
+                    if note is None:
+                        return
+                elif d.action == "schedule":
+                    self.store.set("schedule", cfg.parse_schedule(text))
+                    self.store.set("sleep_override", None)
+                    self.sync_sleep()
+                    note = "✅ Расписание сохранено."
+                elif d.action == "option":
+                    plugins.configure(self.store, d.value, text)
+                    note = "✅ Настройка сохранена."
+                elif d.action in {"factory_word", "remove_word"}:
+                    if text != d.value:
+                        raise InputError("Фраза не совпала. Действие отменено.")
+                    note = await self.confirm(uid, d)
+                else:
+                    raise InputError("Действие недоступно.")
+            elif d.mode == "settle" and text in {pu.DELIVERED, pu.RETIRE}:
+                await self.prompt(
+                    uid,
+                    "settle_final",
+                    f"Заказ #{d.value}. Подтвердите «{text}». Действие необратимо.",
+                    (d.value, text == pu.DELIVERED),
+                )
+                return
+            elif d.mode == "confirm" and text == ui.CONFIRM:
+                if d.action in {"factory", "remove"}:
+                    word = (
+                        ("СБРОС" if d.action == "factory" else "УДАЛИТЬ") + " " + secrets.token_hex(2).upper()
+                    )
+                    await self.prompt(
+                        uid,
+                        d.action + "_word",
+                        "<b>Последнее подтверждение</b>\n"
+                        f"Для необратимого действия введите точно <b>{word}</b>.",
+                        word,
+                        "text",
+                    )
+                    return
+                note = await self.confirm(uid, d)
+            else:
+                await self.show(uid, "Используйте кнопки подтверждения или отмены.")
+                return
+        except InputError as exc:
+            note = escape(str(exc))
+        except ValueError:
+            note = "Неверный формат. Проверьте ввод и повторите."
+        self.dialogs.pop(uid, None)
+        await self.show(uid, note)
+
+    async def confirm(self, uid, d):
+        async with self.refresh_lock:
+            s = self.store
+            if s.snapshot()[0] != d.revision:
+                raise InputError("Аккаунт изменился. Начните заново.")
+            if d.action == "disconnect":
+                warning = " Сверьте приостановленные лоты вручную." if s.pending_lots() else ""
+                s.disconnect()
+                self.connected = False
+                return "✅ Ключ отключён." + warning
+            if d.action == "branding":
+                snap = s.snapshot()[2]
+                if not self.connected or not snap.get("account"):
+                    raise InputError("Сначала проверьте подключение FunPay.")
+                return await branding.apply(self.api, s, snap["account"])
+            if d.action == "stats":
+                s.reset_stats()
+                return "✅ Счётчики сброшены."
+            if d.action == "factory_word":
+                result = await branding.restore(self.api, s)
+                s.factory_reset()
+                self.connected = False
+                self.dialogs.clear()
+                self.pages.clear()
+                return "✅ Настройки сброшены. " + result
+            if d.action in {"sleep_on", "sleep_off"}:
+                s.set("sleep_override", cfg.manual_override(s.get("schedule"), d.action == "sleep_on"))
+                self.sync_sleep()
+                return "Режим изменён."
+            if d.action == "enable":
+                if not self.connected:
+                    raise InputError("Сначала проверьте подключение FunPay.")
+                plugins.toggle(s, d.value, True, s.snapshot()[2])
+                return "Плагин включён."
+            if d.action == "delete_depot":
+                with s.tx():
+                    if d.value not in s.warehouses():
+                        raise InputError("Содержимое склада изменилось. Повторите проверку.")
+                    s.delete_warehouse(d.value["id"])
+                return "Склад удалён."
+            if d.action == "settle_final":
+                s.settle_delivery(*d.value)
+                return "Сверка записана. Товары исключены из повторной выдачи."
+            if d.action == "delivered":
+                plugins.record_manual_delivery(s, d.value)
+                return "Факт ручной выдачи записан."
+            if d.action in {"update", "remove_word"}:
+                if self.maintenance_busy():
+                    raise InputError("Обслуживание уже выполняется.")
+                if d.action == "update" and s.get("update") != d.value:
+                    raise InputError("Результат проверки изменился. Проверьте версию ещё раз.")
+                job = update_check.request("update" if d.action == "update" else "remove", d.value)
+                s.set("maintenance_pending", {"id": job, "time": int(time.time())})
+                return "Запрос передан службе VPS. Дождитесь проверки результата."
+            raise InputError("Действие недоступно.")

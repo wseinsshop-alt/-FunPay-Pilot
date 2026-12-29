@@ -1,7 +1,9 @@
-"""Apply the agreed local artwork and profile text using Telegram's Bot API."""
+"""Only the owner's original JPEG and the long public description are managed."""
+
 import hashlib
 import os
 from pathlib import Path
+
 from .telegram import TelegramError
 
 NAME = "✈️ FunPay • Pilot"
@@ -9,6 +11,13 @@ AVATAR_SHA256 = "78e0388a1d3a1011387de763f409de0698ebfc79303911a83bd3d5161bfc26b
 
 
 def description(username):
+    if (
+        not isinstance(username, str)
+        or not username.strip()
+        or len(username) > 80
+        or not username.isprintable()
+    ):
+        raise ValueError("Не удалось подтвердить ник.")
     return (
         f"Панель управления и автоматизации FunPay пользователя {username}.\n\n"
         "🔑 Управление аккаунтом\n🧩 Система плагинов\n⚙️ Гибкие настройки\n🟢 Круглосуточная работа"
@@ -17,41 +26,97 @@ def description(username):
 
 def avatar():
     path = Path(os.environ.get("PILOT_AVATAR_FILE", "assets/avatar.jpg"))
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 100_000:
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 100_000:
+            return None
+        data = path.read_bytes()
+    except OSError:
         return None
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != AVATAR_SHA256:
-        return None
-    return data
+    if hashlib.sha256(data).hexdigest() == AVATAR_SHA256:
+        return data
+    return None
+
+
+async def _read(api, key):
+    method = "getMyName" if key == "name" else "getMyDescription"
+    response = await api.call(method)
+    if not isinstance(response, dict) or not isinstance(response.get(key), str):
+        raise TelegramError()
+    return response[key]
+
+
+async def _write(api, key, value):
+    method = "setMyName" if key == "name" else "setMyDescription"
+    if await api.call(method, **{key: value}) is not True or await _read(api, key) != value:
+        raise TelegramError()
+
+
+async def _photo(api, uid):
+    result = await api.call("getUserProfilePhotos", user_id=uid, offset=0, limit=1)
+    if not isinstance(result, dict) or not isinstance(result.get("photos"), list):
+        raise TelegramError()
+    if not result["photos"] and result.get("total_count") == 0:
+        return set()
+    try:
+        ids = {
+            p["file_unique_id"]
+            for p in result["photos"][0]
+            if isinstance(p.get("file_unique_id"), str) and p["file_unique_id"]
+        }
+    except (IndexError, TypeError, AttributeError):
+        raise TelegramError() from None
+    if not ids:
+        raise TelegramError()
+    return ids
+
+
+async def _set_photo(api, store, image):
+    me = await api.call("getMe")
+    if (
+        not isinstance(me, dict)
+        or type(me.get("id")) is not int
+        or me["id"] <= 0
+        or me.get("is_bot") is not True
+    ):
+        raise TelegramError()
+    uid = me["id"]
+    before = await _photo(api, uid)
+    if before and sorted(before) == store.get(f"photo_ids:{uid}"):
+        return
+    if await api.call("setMyProfilePhoto", jpeg=image) is not True:
+        raise TelegramError()
+    after = await _photo(api, uid)
+    if not after.difference(before):
+        raise TelegramError()
+    store.set(f"photo_ids:{uid}", sorted(after))
 
 
 async def apply(api, store, username):
-    original = store.get("branding_original")
-    if original is None:
-        try:
-            name = await api.call("getMyName")
-            desc = await api.call("getMyDescription")
-            original = {"name": name["name"], "description": desc["description"]}
-            store.set("branding_original", original)
-        except (TelegramError, KeyError, TypeError):
-            return "Не удалось сохранить исходное оформление. Изменения отменены."
-    steps = [
-        ("Название", "setMyName", {"name": NAME}),
-        ("Описание", "setMyDescription", {"description": description(username)}),
-    ]
-    image = avatar()
-    if image is not None:
-        steps.append(("Аватарка", "setMyProfilePhoto", {"jpeg": image}))
+    target = {"name": NAME, "description": description(username)}
+    try:
+        previous = {key: await _read(api, key) for key in target}
+    except TelegramError:
+        return "Не удалось прочитать текущее оформление. Изменения отменены."
+    if store.get("branding_original") is None:
+        store.set("branding_original", previous)
     results = []
-    for label, method, params in steps:
+    for key, label in (("name", "Название"), ("description", "Описание")):
         try:
-            ok = await api.call(method, **params)
-            results.append(f"{'✅' if ok is True else '⚠️'} {label}")
+            if previous[key] != target[key]:
+                await _write(api, key, target[key])
+            results.append("✅ " + label)
         except TelegramError:
-            results.append(f"⚠️ {label} — Telegram отклонил запрос")
+            results.append(f"⚠️ {label} — результат не подтверждён")
+    image = avatar()
     if image is None:
-        results.append("⚠️ Аватарка — исходный JPEG не найден или не совпадает.")
-    return "Оформление:\n" + "\n".join(results)
+        results.append("⚠️ Аватарка сохранена без изменений. Нужен оригинальный JPEG.")
+    else:
+        try:
+            await _set_photo(api, store, image)
+            results.append("✅ Аватарка")
+        except TelegramError:
+            results.append("⚠️ Аватарка — результат не подтверждён")
+    return "Оформление\n" + "\n".join(results)
 
 
 async def restore(api, store):
@@ -59,15 +124,16 @@ async def restore(api, store):
     if not isinstance(original, dict):
         return ""
     failures = []
-    for label, method, params in (
-        ("название", "setMyName", {"name": original["name"]}),
-        ("описание", "setMyDescription", {"description": original["description"]}),
-    ):
+    for key, label in (("name", "название"), ("description", "описание")):
+        if not isinstance(original.get(key), str):
+            failures.append(label)
+            continue
         try:
-            if await api.call(method, **params) is not True:
-                failures.append(label)
+            await _write(api, key, original[key])
         except TelegramError:
             failures.append(label)
-    suffix = "Исходное фото автоматически не восстанавливается."
-    return ("Не удалось восстановить: " + ", ".join(failures) + ". " if failures else
-            "Исходное название и описание восстановлены. ") + suffix
+    return (
+        ("Не восстановлено — " + ", ".join(failures) + ". ")
+        if failures
+        else "Исходное название и описание восстановлены. "
+    ) + "Фото сохраняется."

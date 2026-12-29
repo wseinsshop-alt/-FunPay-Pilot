@@ -1,6 +1,7 @@
 """Settings vocabulary, schedule calculation and observed account events."""
+
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 from .funpay import order_counts
@@ -22,6 +23,7 @@ NOTICES = {
     "key": "🔑 Ошибка Golden Key",
 }
 UNAVAILABLE = {"dispute", "review", "rating"}
+INSTALL_UPDATE = "⬆️ Установить обновление"
 DAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 ALL_ON, ALL_OFF = "🔔 Включить всё", "🔕 Выключить всё"
 SLEEP_ON, SLEEP_OFF = "🌙 Включить сейчас", "☀️ Выключить сейчас"
@@ -74,12 +76,31 @@ def scheduled(schedule, now=None):
 
 def sleeping(schedule, override, now=None):
     planned = scheduled(schedule, now)
+    if override and override.get("until") and (now or datetime.now(MSK)).timestamp() >= override["until"]:
+        return planned
     if override is not None and override.get("baseline") == planned:
         return bool(override["active"])
     return planned
 
 
+def manual_override(schedule, active, now=None):
+    now = (now or datetime.now(MSK)).astimezone(MSK)
+    result = {"baseline": scheduled(schedule, now), "active": active}
+    if schedule and schedule.get("enabled"):
+        for i in range(9):
+            for boundary in sorted((schedule["start"], schedule["end"])):
+                local = (now + timedelta(days=i)).replace(
+                    hour=minute(boundary) // 60, minute=minute(boundary) % 60, second=0, microsecond=0
+                )
+                if local > now and scheduled(schedule, local) != result["baseline"]:
+                    result["until"] = int(local.timestamp())
+                    return result
+    return result
+
+
 def order_state(order):
+    if order.get("status") in {"disputed", "partial"}:
+        return order["status"]
     counts = order_counts([order])
     return next((k for k in ("active", "completed", "cancelled") if counts[k]), "unknown")
 
@@ -114,15 +135,24 @@ def events(old, new):
                     counts["closed_order"] += 1
                 elif state == "cancelled":
                     counts["cancelled_order"] += 1
-        labels = {"new_order": "Обнаружено оплаченных заказов в загруженной странице",
-                  "closed_order": "Заказов отмечено завершёнными",
-                  "cancelled_order": "Заказов отмечено отменёнными"}
+        labels = {
+            "new_order": "Новых оплаченных заказов",
+            "closed_order": "Заказов отмечено завершёнными",
+            "cancelled_order": "Заказов отмечено отменёнными",
+        }
         out.extend((kind, f"{labels[kind]}: {count}") for kind, count in counts.items() if count)
     before, after = old.get("_chats"), new.get("_chats")
     if isinstance(before, dict) and isinstance(after, dict):
-        count = sum(1 for cid, item in after.items()
-                    if item.get("unread") and
-                    (cid not in before or not before[cid].get("unread") or before[cid].get("fingerprint") != item.get("fingerprint")))
+        count = sum(
+            1
+            for cid, item in after.items()
+            if item.get("unread")
+            and (
+                cid not in before
+                or not before[cid].get("unread")
+                or before[cid].get("fingerprint") != item.get("fingerprint")
+            )
+        )
         if count:
             out.append(("message", f"Обнаружено новых непрочитанных сообщений / чатов: {count}"))
     if changed_amounts(old.get("balances"), new.get("balances")):

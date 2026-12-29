@@ -1,364 +1,530 @@
-"""One Telegram process, one queue per authorized administrator."""
+"""One Telegram poller, per-administrator menus, and one serialized FunPay session."""
+
 import asyncio
+import os
 import time
-from . import ui, connection, settings as cfg, branding, update_check
-from .funpay import PilotError, TemporaryError, AccessDenied
-from .telegram import TelegramError
+from html import escape
+
+from . import connection, plugin_ui as pu, plugins, settings as cfg, ui, update_check
+from .dialogs import Dialogs
+from .errors import InputError
+from .funpay import AccessDenied, FunPayClient, PilotError, RateLimited, SessionMissing
+from .permissions import permitted
 from .service import ready
+from .telegram import TelegramError
 
-class Bot:
+POLL_INTERVAL = 120
+
+
+class Bot(Dialogs):
     def __init__(self, api, store, admins):
-        self.api,self.store,self.admins=api,store,set(admins)
-        self.pages={}
-        self.pending={}
-        self.connected=False
-        self.dialogs={}
-        self.settings_lock=asyncio.Lock()
-        self.refresh_lock=asyncio.Lock()
-        self.blocked_revision=None
-        self.last_attempt=0.0
-        self.last_attempt_revision=None
-        self.locks={uid:asyncio.Lock() for uid in admins}
-    async def delete(self,uid,mid):
-        if not mid: return True
-        try:
-            return await asyncio.wait_for(self.api.call("deleteMessage",chat_id=uid,message_id=mid),3) is True
-        except (TelegramError,TimeoutError):
-            return False
-    def options(self,uid):
-        schedule=self.store.get("schedule")
-        return {"schedule":schedule,"sleep":cfg.sleeping(schedule,self.store.get("sleep_override")),
-                "notices":self.store.notice_preferences(uid),
-                "update":self.store.get("update"),"notice_count":self.store.notice_count()}
+        self.api, self.store, self.admins = api, store, set(admins)
+        self.pages = {}
+        self.dialogs = {}
+        self.history = {}
+        self.offsets = {}
+        self.connected = False
+        self.refresh_lock = asyncio.Lock()
+        self.version_lock = asyncio.Lock()
+        self.locks = {uid: asyncio.Lock() for uid in admins}
 
-    async def show(self,uid,note=""):
-        page=self.pages.get(uid,"home")
-        _,_,snap=self.store.read()
+    async def delete(self, uid, mid):
+        if not mid:
+            return False
+        try:
+            return (
+                await asyncio.wait_for(self.api.call("deleteMessage", chat_id=uid, message_id=mid), 4) is True
+            )
+        except (TelegramError, TimeoutError):
+            return False
+
+    def maintenance_busy(self):
+        pending = self.store.get("maintenance_pending") or {}
+        return bool(pending and time.time() - pending.get("time", 0) < 1800)
+
+    def options(self, uid):
+        page = self.pages.get(uid, "home")
+        s = self.store
+        with s.tx(False):
+            snap = s.snapshot()[2]
+            opts = {
+                "schedule": s.get("schedule"),
+                "sleep": plugins.current_sleep(s),
+                "notices": s.notice_preferences(uid),
+                "update": s.get("update"),
+                "notice_count": s.notice_count(),
+                "chat_input": os.getenv("PILOT_KEY_CHAT", "1") == "1",
+                "offset": self.offsets.get(uid, 0),
+            }
+            if page in {"home", "plugins", "account", "sales", "sleep", "warehouses", *plugins.PLUGINS}:
+                opts.update(plugins.options(s, snap, self.connected))
+            if page == "history":
+                plugin = self.history[uid]
+                opts["history_plugin"] = plugin
+                opts["history"] = s.history(plugin, pu.PAGE_SIZE + 1, opts["offset"])
+                opts["tickets"] = (
+                    {r["subject"]: s.pget("ticket:" + r["subject"], "открыто") for r in opts["history"]}
+                    if plugin == "support"
+                    else {}
+                )
+            if page == "update":
+                current = update_check.read_status()
+                opts["managed"] = update_check.directory() is not None and not self.maintenance_busy()
+                if current:
+                    opts["maintenance"] = update_check.STATUS[current["state"]]
+            return opts
+
+    def render(self, uid):
+        _, configured, snap = self.store.snapshot()
+        return ui.render(
+            self.pages.get(uid, "home"),
+            snap,
+            connected=self.connected,
+            configured=configured,
+            read_allowed=connection.allowed(),
+            options=self.options(uid),
+        )
+
+    async def show(self, uid, note=""):
         if uid in self.dialogs:
-            action,expiry,prompt,revision=self.dialogs[uid]
-            text=prompt
-            rows=[[ui.yes(ui.CONFIRM),ui.no(ui.CANCEL)]] if action not in {"schedule","factory_word"} else [[ui.no(ui.CANCEL)]]
-        elif uid in self.pending:
-            text="<b>🔑 Введите Golden Key</b>\nОтправьте ключ своего аккаунта. Для отмены нажмите «Отмена».\nTelegram-боты не имеют сквозного шифрования; удаление не гарантирует исчезновение копий."
-            rows=[[ui.no(ui.CANCEL)]]
+            dialog = self.dialogs[uid]
+            text = dialog.prompt
+            rows = [[ui.no(ui.CANCEL)]]
+            if dialog.mode == "confirm":
+                rows = [[ui.yes(ui.CONFIRM), ui.no(ui.CANCEL)]]
+            elif dialog.mode == "settle":
+                rows.insert(0, [ui.yes(pu.DELIVERED), ui.no(pu.RETIRE)])
         else:
-            text,rows=ui.render(page,snap,connected=self.connected,configured=self.store.configured(),read_allowed=connection.allowed(),options=self.options(uid))
-        old=self.store.menu(uid)
-        msg=await self.api.send(uid, (note+"\n\n" if note else "")+text,rows)
-        self.store.save_menu(uid,msg["message_id"])
-        if old and old!=msg["message_id"]: await self.delete(uid,old)
-    async def handle(self,update):
-        m=update.get("message") or {}
-        uid=m.get("from",{}).get("id")
-        if uid not in self.admins or m.get("chat",{}).get("type")!="private" or m["chat"].get("id")!=uid:
+            text, rows = self.render(uid)
+        old = self.store.menu(uid)
+        msg = await self.api.send(uid, (note + "\n\n" if note else "") + text, rows)
+        if not isinstance(msg, dict) or type(msg.get("message_id")) is not int:
+            raise TelegramError()
+        self.store.save_menu(uid, msg["message_id"])
+        if old and old != msg["message_id"]:
+            await self.delete(uid, old)
+
+    async def handle(self, update):
+        m = update.get("message") or {}
+        uid = m.get("from", {}).get("id")
+        if (
+            type(uid) is not int
+            or uid not in self.admins
+            or m.get("chat", {}).get("type") != "private"
+            or m["chat"].get("id") != uid
+            or m.get("from", {}).get("is_bot")
+        ):
             return
-        text=m.get("text")
-        if not isinstance(text,str): return
         async with self.locks[uid]:
+            if type(update.get("update_id")) is int and not self.store.accept_update(
+                uid, update["update_id"]
+            ):
+                return
             if uid in self.dialogs:
-                await self.dialog_input(uid,text,m.get("message_id"))
+                await self.dialog_input(uid, m)
                 return
-            pending=self.pending.get(uid)
-            if pending:
-                if text in {ui.CANCEL,ui.BACK,"/start"}:
-                    self.pending.pop(uid,None)
-                    if text=="/start": self.pages[uid]="home"
-                    await self.delete(uid,m.get("message_id"))
-                    await self.show(uid)
-                    return
-                if not await self.delete(uid,m.get("message_id")):
-                    self.pending.pop(uid,None)
-                    await self.show(uid,"Не удалось удалить сообщение. Удалите его вручную; ключ не обработан.")
-                    return
-                revision,expires=pending
-                if time.monotonic()>expires or not connection.allowed():
-                    self.pending.pop(uid,None)
-                    await self.show(uid,"Ввод отменён.")
-                    return
-                try:
-                    key=connection.normalize(text)
-                    snap=await asyncio.to_thread(connection.fetch,key,include_events=True)
-                    async with self.settings_lock:
-                        if not self.store.connect(revision,key,snap):
-                            raise ValueError("Настройки изменились.")
-                        self.connected=True
-                except (ValueError,PermissionError,PilotError) as exc:
-                    from .funpay import AccessDenied
-                    if isinstance(exc, TemporaryError):
-                        reason = "FunPay временно недоступен."
-                    elif isinstance(exc, AccessDenied):
-                        status = getattr(exc, "status", None)
-                        reason = f"FunPay отклонил запрос (HTTP {status})." if status in (401,403,429) else "FunPay ограничил доступ."
-                    else:
-                        reason = "Ключ или подключение не подтверждены."
-                    await self.show(uid,reason+" Прежний ключ не изменён.")
-                    return
-                self.pending.pop(uid,None)
-                self.pages[uid]="home"
-                await self.show(uid,ui.connection_success(snap))
+            text = m.get("text")
+            if not isinstance(text, str):
                 return
-            cleanup=asyncio.create_task(self.delete(uid,m.get("message_id")))
+            cleanup = asyncio.create_task(self.delete(uid, m.get("message_id")))
             try:
-                page=self.pages.get(uid,"home")
-                _,_,snap=self.store.read()
-                _,rows=ui.render(page,snap,connected=self.connected,configured=self.store.configured(),read_allowed=connection.allowed(),options=self.options(uid))
-                if text=="/start": self.pages[uid]="home"
-                elif text not in ui.values(rows): return
-                elif page=="home" and text==ui.REFRESH:
-                    note=await self.refresh_account(manual=True)
-                    await self.show(uid,note)
+                page = self.pages.get(uid, "home")
+                if text == "/start":
+                    self.pages[uid] = "home"
+                elif text not in ui.values(self.render(uid)[1]):
+                    await self.show(uid, "Используйте кнопки текущего меню.")
                     return
-                elif text in {ui.BACK,ui.CANCEL}: self.pages[uid]=ui.PARENTS.get(page,"home")
-                elif await self.setting_action(uid,page,text,snap): return
-                elif text in ui.LINKS: self.pages[uid]=ui.LINKS[text]
-                elif page=="gold" and text in {ui.ADD,ui.REPLACE}:
-                    if not connection.allowed():
-                        await self.show(uid,"Сначала настройте разрешённое подключение. Не отправляйте ключ.")
-                        return
-                    self.pending[uid]=(self.store.read()[0],time.monotonic()+120)
+                elif text in {ui.BACK, ui.CANCEL}:
+                    self.pages[uid] = self.history[uid] if page == "history" else ui.PARENTS.get(page, "home")
+                elif text in ui.LINKS:
+                    self.pages[uid] = ui.LINKS[text]
+                elif page == "home" and text == ui.REFRESH:
+                    await self.show(uid, await self.refresh_account(manual=True))
+                    return
+                elif page in {*plugins.PLUGINS, "warehouses", "history"}:
+                    await self.plugin_action(uid, page, text)
+                    return
+                else:
+                    await self.setting_action(uid, page, text)
+                    return
                 await self.show(uid)
+            except InputError as exc:
+                await self.show(uid, escape(str(exc)))
             finally:
                 await cleanup
-    async def prompt(self,uid,action,message):
-        self.dialogs[uid]=(action,time.monotonic()+120,message,self.store.read()[0])
+
+    async def setting_action(self, uid, page, text):
+        s = self.store
+        if page == "gold":
+            if text == ui.CHECK_KEY:
+                note = await self.refresh_account(manual=True, check=True)
+                await self.show(uid, note or "✅ Подключение подтверждено.")
+                return
+            if text in {ui.ADD, ui.REPLACE}:
+                if not connection.allowed() or os.getenv("PILOT_KEY_CHAT", "1") != "1":
+                    raise InputError("Ввод ключа недоступен.")
+                if self.cooldown("candidate") > 0:
+                    raise InputError("Проверка ключа недавно выполнялась. Повторите позже.")
+                await self.prompt(
+                    uid,
+                    "key",
+                    "<b>🔑 Введите Golden Key</b>\nОтправьте только ключ своего аккаунта. "
+                    "Сообщение будет удалено перед проверкой. Telegram может сохранить копию. "
+                    "Действующий ключ сохранится до успешной проверки.",
+                    mode="text",
+                )
+                return
+            if text == ui.DISCONNECT:
+                warning = " Приостановленные лоты придётся проверить вручную." if s.pending_lots() else ""
+                await self.prompt(
+                    uid,
+                    "disconnect",
+                    "Отключить Golden Key? Чтение и автоматические операции остановятся." + warning,
+                )
+                return
+        elif page == "notices":
+            if text in {cfg.ALL_ON, cfg.ALL_OFF}:
+                s.set_notices(uid, cfg.NOTICES, text == cfg.ALL_ON)
+            else:
+                kind = next(k for k, v in cfg.NOTICES.items() if v == text)
+                s.set_notices(uid, [kind], not s.notice(uid, kind))
+        elif page == "sleep":
+            if text == cfg.SCHEDULE:
+                self.pages[uid] = "schedule"
+            elif text in {cfg.SLEEP_ON, cfg.SLEEP_OFF}:
+                msg = (
+                    "Состояние доступных лотов будет проверено при синхронизации."
+                    if permitted("sleep")
+                    else "Изменение лотов недоступно. Проверьте лоты вручную."
+                )
+                await self.prompt(
+                    uid,
+                    "sleep_on" if text == cfg.SLEEP_ON else "sleep_off",
+                    "Подтвердите переключение спящего режима. " + msg,
+                )
+                return
+        elif page == "schedule":
+            if text == cfg.EDIT_SCHEDULE:
+                await self.prompt(
+                    uid,
+                    "schedule",
+                    "<b>🕒 Расписание по МСК</b>\nВведите начало, конец и дни, например\n"
+                    "23:00 08:00 Пн,Ср,Пт\n\nТакже подойдут «будни», «выходные» или «каждый день».",
+                    mode="text",
+                )
+                return
+            schedule = s.get("schedule")
+            if schedule:
+                schedule["enabled"] = text == cfg.SCHEDULE_ON
+                s.set("schedule", schedule)
+                s.set("sleep_override", None)
+                self.sync_sleep()
+        elif page == "branding" and text == cfg.APPLY:
+            await self.prompt(
+                uid, "branding", "Применить оформление? Username и краткое описание сохранятся."
+            )
+            return
+        elif page == "update":
+            if text == cfg.CHECK_UPDATE:
+                await self.check_version(manual=True)
+            elif text == cfg.INSTALL_UPDATE:
+                target = s.get("update")
+                await self.prompt(
+                    uid,
+                    "update",
+                    f"Установить версию {escape(target['latest'])} из main? "
+                    "Служба создаст резервную копию, проверит сборку и перезапустит бота.",
+                    target,
+                )
+                return
+        elif page == "reset":
+            if text == cfg.RESET_STATS:
+                await self.prompt(
+                    uid, "stats", "Сбросить локальные счётчики? Заказы, история и остатки сохранятся."
+                )
+                return
+            if text in {cfg.FACTORY, cfg.REMOVE}:
+                pending = s.pending_lots()
+                extra = f" Сначала проверьте лоты на FunPay ({pending})." if pending else ""
+                if text == cfg.REMOVE and not update_check.directory():
+                    raise InputError("Нет службы установки Pilot. Удаление недоступно.")
+                prompt = (
+                    "Удалить эту установку с VPS вместе с базой, ключами и локальными копиями Pilot?"
+                    if text == cfg.REMOVE
+                    else "Удалить ключ, все склады, историю, шаблоны и настройки? Telegram-бот останется."
+                )
+                await self.prompt(uid, "remove" if text == cfg.REMOVE else "factory", prompt + extra)
+                return
         await self.show(uid)
 
     def sync_sleep(self):
-        schedule=self.store.get("schedule")
-        override=self.store.get("sleep_override")
-        planned=cfg.scheduled(schedule)
-        if override is not None and override.get("baseline") != planned:
-            self.store.set("sleep_override",None)
-            override=None
-        active=cfg.sleeping(schedule,override)
-        previous=self.store.get("sleep_state")
-        self.store.set("sleep_state",active)
-        if previous is not None and previous!=active:
-            text="🌙 Спящий режим включён." if active else "☀️ Спящий режим выключен."
-            self.store.enqueue([("plugins",text+" Лоты на FunPay не изменялись.")],self.admins)
+        s = self.store
+        with s.tx():
+            schedule = s.get("schedule")
+            override = s.get("sleep_override")
+            if override and (
+                override.get("baseline") != cfg.scheduled(schedule)
+                or override.get("until", float("inf")) <= time.time()
+            ):
+                s.set("sleep_override", None)
+                override = None
+            active = cfg.sleeping(schedule, override)
+            previous = s.get("sleep_state")
+            if previous == active:
+                return
+            s.set("sleep_state", active)
+            if previous is not None or active:
+                text = "🌙 Спящий режим включён." if active else "☀️ Спящий режим выключен."
+                if permitted("sleep") and s.configured():
+                    text += " Сверка собственных лотов при синхронизации."
+                else:
+                    text += " Управление лотами недоступно. Проверьте их вручную."
+                s.enqueue([("plugins", text)], self.admins)
 
-    async def setting_action(self,uid,page,text,snap):
-        if page=="notices":
-            if text in {cfg.ALL_ON,cfg.ALL_OFF}:
-                self.store.set_notices(uid,cfg.NOTICES,text==cfg.ALL_ON)
-            else:
-                kind=next((k for k,v in cfg.NOTICES.items() if v==text),None)
-                if kind is None: return False
-                self.store.set_notices(uid,[kind],not self.store.notice(uid,kind))
-            await self.show(uid)
-            return True
-        if page=="sleep" and text==cfg.SCHEDULE:
-            self.pages[uid]="schedule"
-            await self.show(uid)
-            return True
-        if page=="sleep" and text in {cfg.SLEEP_ON,cfg.SLEEP_OFF}:
-            await self.prompt(uid,"sleep_on" if text==cfg.SLEEP_ON else "sleep_off",
-                              "Подтвердите переключение спящего режима. Лоты пока не изменяются.")
-            return True
-        if page=="schedule" and text==cfg.EDIT_SCHEDULE:
-            await self.prompt(uid,"schedule","<b>🕒 Настройка расписания</b>\nВведите одной строкой:\n23:00 08:00 каждый день\n\nТакже: будни, выходные или Пн,Ср,Пт. Время МСК.")
-            return True
-        if page=="schedule" and text in {cfg.SCHEDULE_ON,cfg.SCHEDULE_OFF}:
-            async with self.settings_lock:
-                schedule=self.store.get("schedule")
-                if schedule:
-                    schedule["enabled"]=text==cfg.SCHEDULE_ON
-                    self.store.set("schedule",schedule)
-                    self.store.set("sleep_override",None)
-                    self.sync_sleep()
-            await self.show(uid)
-            return True
-        if page=="branding" and text==cfg.APPLY:
-            await self.prompt(uid,"branding","Подтвердите установку согласованного оформления. Username и краткое описание не меняются.")
-            return True
-        if page=="update" and text==cfg.CHECK_UPDATE:
-            result=await asyncio.to_thread(update_check.check)
-            old=self.store.get("update") or {}
-            self.store.set("update",result)
-            if result.get("newer") and result.get("latest")!=old.get("latest"):
-                self.store.enqueue([("update","Доступна новая сборка FunPay • Pilot: "+result["latest"])],self.admins)
-            await self.show(uid)
-            return True
-        if page=="reset":
-            if text==cfg.RESET_STATS:
-                await self.prompt(uid,"stats","Обнулить локальный счётчик уведомлений? Данные FunPay сохранятся.")
-            elif text==cfg.FACTORY:
-                await self.prompt(uid,"factory","Удалить Golden Key и все настройки? Аккаунт FunPay не изменится.")
-            elif text==cfg.REMOVE:
-                await self.show(uid,"Полное удаление: sudo bash /opt/funpay-pilot-dev/current/src/uninstall.sh на VPS.")
-            else: return False
-            return True
-        if page=="gold" and text==ui.DISCONNECT:
-            await self.prompt(uid,"disconnect","Отключить Golden Key? Чтение аккаунта остановится.")
-            return True
-        return False
+    def cooldown(self, kind="poll"):
+        return max(
+            0,
+            int(
+                max(self.store.get("rate_until", 0), self.store.get("next:" + kind, 0)) - time.time() + 0.999
+            ),
+        )
 
-    async def dialog_input(self,uid,text,mid):
-        action,expiry,prompt,revision=self.dialogs[uid]
-        await self.delete(uid,mid)
-        if text in {ui.CANCEL,ui.BACK,"/start"} or time.monotonic()>expiry:
-            self.dialogs.pop(uid,None)
-            if text=="/start": self.pages[uid]="home"
-            await self.show(uid)
+    def limit(self, exc):
+        self.store.set("rate_until", max(self.store.get("rate_until", 0), int(time.time()) + exc.retry_after))
+
+    async def replace_key(self, uid, dialog, text):
+        self.dialogs.pop(uid, None)
+        if not connection.allowed() or os.getenv("PILOT_KEY_CHAT", "1") != "1" or not text:
+            raise InputError("Ввод ключа отменён.")
+        if self.refresh_lock.locked():
+            raise InputError("Синхронизация уже выполняется. Дождитесь её окончания.")
+        async with self.refresh_lock:
+            if dialog.revision != self.store.snapshot()[0]:
+                raise InputError("Аккаунт изменился.")
+            if self.cooldown("candidate"):
+                raise InputError("Действует ограничение частоты проверок.")
+            try:
+                candidate = connection.normalize(text)
+                self.store.set("next:candidate", int(time.time()) + 30)
+                snap = await asyncio.to_thread(connection.fetch, candidate, include_events=True)
+                if not self.store.connect(dialog.revision, candidate, snap):
+                    raise InputError("Настройки изменились.")
+                self.store.set("next:poll", int(time.time()) + POLL_INTERVAL)
+                self.connected = True
+                self.pages[uid] = "home"
+                note = ui.connection_success(snap)
+            except RateLimited as exc:
+                self.limit(exc)
+                note = "FunPay ограничил частоту запросов. Прежний ключ сохранён."
+            except InputError:
+                raise
+            except (ValueError, PermissionError, PilotError):
+                note = "Ключ или подключение не подтверждены. Прежний ключ не изменён."
+        await self.show(uid, note)
+
+    def failure(self, kind, text):
+        if self.store.get("last_failure") != kind:
+            self.store.enqueue([(kind, text)], self.admins)
+            self.store.set("last_failure", kind)
+        self.connected = False
+
+    async def refresh_account(self, manual=False, check=False):
+        if self.refresh_lock.locked():
+            return "Обновление уже выполняется."
+        async with self.refresh_lock:
+            s = self.store
+            revision, key, old = s.read()
+            if not key or not connection.allowed():
+                self.connected = False
+                return "Сначала подключите FunPay."
+            if not check and s.get("blocked") == revision:
+                return "Доступ приостановлен. Проверьте Golden Key в настройках."
+            delay = self.cooldown()
+            if delay:
+                return f"Следующий запрос доступен через {delay} с."
+            s.set("next:poll", int(time.time()) + POLL_INTERVAL)
+            client = FunPayClient(key, "FunPay-Pilot")
+            try:
+                snap = await asyncio.to_thread(
+                    connection.fetch,
+                    key,
+                    include_events=True,
+                    client=client,
+                    blocked=old.get("_blocked_sources", []),
+                    chat_blocked=bool(old.get("_chat_blocked")),
+                    lot_id=s.pget("balance_lot"),
+                )
+                if old.get("id") and snap["id"] != old["id"]:
+                    raise AccessDenied("Профиль изменился.")
+                if not s.observe(revision, snap, self.admins):
+                    return "Подключение изменилось."
+                self.connected = True
+            except RateLimited as exc:
+                self.limit(exc)
+                self.failure("system", "FunPay ограничил частоту запросов. Проверки временно отложены.")
+                return "FunPay ограничил запросы. Дождитесь снятия лимита."
+            except (AccessDenied, SessionMissing):
+                s.set("blocked", revision)
+                self.failure("key", "Подключение приостановлено. Проверьте Golden Key и разрешения.")
+                return "Авторизация не подтверждена. Проверьте Golden Key."
+            except (PermissionError, ValueError, PilotError):
+                self.failure(
+                    "system", "Не удалось обновить профиль FunPay. Сохранены последние подтверждённые данные."
+                )
+                return "Данные FunPay временно недоступны."
+            if not check and isinstance(client.account, dict):
+                engine = plugins.Engine(s, client, key, revision, self.admins)
+                try:
+                    await asyncio.to_thread(engine.run)
+                except RateLimited as exc:
+                    self.limit(exc)
+                    s.enqueue(
+                        [("system", "Достигнут лимит FunPay. Дальнейшие запросы отложены.")], self.admins
+                    )
+            return ""
+
+    async def check_version(self, manual=False):
+        if self.version_lock.locked():
             return
-        if action=="schedule":
-            try: schedule=cfg.parse_schedule(text)
-            except ValueError as exc:
-                await self.show(uid,str(exc))
+        async with self.version_lock:
+            s = self.store
+            previous = s.get("update") or {}
+            if time.time() - previous.get("checked", 0) < (30 if manual else 21600):
                 return
-            async with self.settings_lock:
-                self.store.set("schedule",schedule)
-                self.store.set("sleep_override",None)
-                self.sync_sleep()
-            self.dialogs.pop(uid,None)
-            await self.show(uid,"✅ Расписание сохранено.")
-            return
-        if action=="factory_word":
-            if text!="СБРОС":
-                await self.show(uid,"Введите СБРОС или отмените действие.")
+            revision = s.snapshot()[0]
+            current = await asyncio.to_thread(update_check.check)
+            if revision != s.snapshot()[0]:
                 return
-        elif text!=ui.CONFIRM:
+            s.set("update", current)
+            if current.get("newer"):
+                s.once(
+                    "update",
+                    "available:" + current["sha"],
+                    "Доступна версия FunPay • Pilot " + current["latest"] + ".",
+                    self.admins,
+                )
+
+    def sync_maintenance(self):
+        status = update_check.read_status()
+        if not status or status["state"] in {"preparing", "activating"}:
             return
-        if action=="factory":
-            if self.store.read()[0]!=revision:
-                self.dialogs.pop(uid,None)
-                await self.show(uid,"Аккаунт изменился. Начните заново.")
+        s = self.store
+        with s.tx():
+            if s.get("maintenance_seen") == status["id"]:
                 return
-            self.dialogs[uid]=("factory_word",time.monotonic()+120,"<b>Последнее подтверждение</b>\nВведите СБРОС для удаления ключа и настроек.",revision)
-            await self.show(uid)
-            return
-        self.dialogs.pop(uid,None)
-        note=""
-        async with self.settings_lock:
-            if action in {"branding","disconnect","factory_word"} and self.store.read()[0]!=revision:
-                note="Аккаунт изменился. Начните заново."
-            elif action=="branding":
-                _,_,snap=self.store.read()
-                if self.connected and snap.get("account"):
-                    note=await branding.apply(self.api,self.store,snap["account"])
-                else: note="Сначала подключите FunPay."
-            elif action=="stats":
-                self.store.reset_stats()
-                note="✅ Локальная статистика сброшена."
-            elif action=="factory_word":
-                result=await branding.restore(self.api,self.store)
-                self.store.factory_reset()
-                self.connected=False
-                self.pending.clear()
-                self.dialogs.clear()
-                self.pages[uid]="home"
-                note="✅ Настройки сброшены. "+result
-            elif action=="disconnect":
-                self.store.disconnect()
-                self.connected=False
-                note="✅ Ключ отключён."
-            elif action in {"sleep_on","sleep_off"}:
-                self.store.set("sleep_override",{"active":action=="sleep_on","baseline":cfg.scheduled(self.store.get("schedule"))})
-                self.sync_sleep()
-                note="✅ Режим изменён."
-        await self.show(uid,note)
+            s.set("maintenance_seen", status["id"])
+            if (s.get("maintenance_pending") or {}).get("id") == status["id"]:
+                s.set("maintenance_pending", None)
+            if status["state"] == "ok":
+                s.set("update", None)
+            s.enqueue([("update", update_check.STATUS[status["state"]])], self.admins)
 
     async def settings_loop(self):
         while True:
-            async with self.settings_lock:
-                self.sync_sleep()
+            self.sync_sleep()
+            self.sync_maintenance()
+            if update_check.directory() and not self.maintenance_busy():
+                await self.check_version()
             await asyncio.sleep(15)
 
     async def notice_loop(self):
         while True:
-            event=self.store.claim()
+            event = self.store.claim()
             if event:
-                uid,kind,text=event
-                if uid in self.admins and self.store.notice(uid,kind):
+                uid, kind, text = event
+                if uid in self.admins and kind in cfg.NOTICES and self.store.notice(uid, kind):
                     try:
-                        await self.api.send(uid,cfg.NOTICES[kind]+"\n"+text)
+                        await self.api.send(uid, cfg.NOTICES[kind] + "\n" + text)
                         self.store.count_notice()
-                    except TelegramError:
-                        pass
+                    except TelegramError as exc:
+                        if exc.code == 401:
+                            raise
+                        if exc.code == 429:
+                            await asyncio.sleep(max(1, exc.retry_after))
+                            self.store.enqueue([(kind, text)], [uid])
                 await asyncio.sleep(1)
             else:
-                await asyncio.sleep(3)
-
-    async def refresh_account(self, manual=False):
-        if manual and self.refresh_lock.locked():
-            return "Обновление уже выполняется."
-        async with self.refresh_lock:
-            revision,key,old=self.store.read()
-            if not key or not connection.allowed():
-                self.connected=False
-                return "Сначала подключите FunPay."
-            if revision==self.blocked_revision:
-                return "Доступ приостановлен. Проверьте Golden Key в настройках."
-            if self.last_attempt_revision==revision and time.monotonic()-self.last_attempt < 120:
-                return "Данные недавно проверены. Повторите позже."
-            self.last_attempt=time.monotonic()
-            self.last_attempt_revision=revision
-            try:
-                snap=await asyncio.to_thread(connection.fetch,key,include_events=True,chat_blocked=bool(old.get("_chat_blocked")))
-                if snap["id"]!=old.get("id"):
-                    raise ValueError("Профиль изменился.")
-                observed=cfg.events(old,snap)
-                if isinstance(old.get("_orders"),dict) and isinstance(snap.get("_orders"),dict):
-                    combined={**old["_orders"],**snap["_orders"]}
-                    snap["_orders"]=dict(list(combined.items())[-1500:])
-                async with self.settings_lock:
-                    if self.store.refresh(revision,snap,observed,self.admins):
-                        self.connected=True
-                        return ""
-                return "Подключение изменилось."
-            except TemporaryError:
-                if self.store.read()[0]==revision:
-                    if self.connected:
-                        self.store.enqueue([("system","FunPay временно недоступен.")],self.admins)
-                    self.connected=False
-                return "FunPay временно недоступен."
-            except (PermissionError,ValueError,PilotError) as exc:
-                if self.store.read()[0]==revision:
-                    self.connected=False
-                    self.blocked_revision=revision
-                    kind="key" if isinstance(exc,AccessDenied) else "system"
-                    self.store.enqueue([(kind,"Подключение FunPay приостановлено. Проверьте Golden Key и доступ.")],self.admins)
-                return "Не удалось обновить данные."
+                await asyncio.sleep(2)
 
     async def monitor(self):
         while True:
-            await self.refresh_account()
-            await asyncio.sleep(120)
+            if not self.maintenance_busy():
+                await self.refresh_account()
+            await asyncio.sleep(min(POLL_INTERVAL, max(10, self.cooldown())))
 
-    async def run(self):
-        await self.api.verify()
-        ready()
-        monitor=asyncio.create_task(self.monitor())
-        settings_task=asyncio.create_task(self.settings_loop())
-        notices_task=asyncio.create_task(self.notice_loop())
+    async def poll(self, timeout=20):
+        data = await self.api.call(
+            "getUpdates", offset=self.store.offset(), timeout=timeout, allowed_updates=["message"], limit=20
+        )
+        if not isinstance(data, list) or not all(
+            isinstance(item, dict) and type(item.get("update_id")) is int for item in data
+        ):
+            raise TelegramError()
+        return data
+
+    async def dispatch(self, updates):
         async def batch(items):
             for update in items:
                 try:
                     await self.handle(update)
                 except TelegramError as exc:
-                    if exc.code in (401,409): raise
-                    await asyncio.sleep(max(1,exc.retry_after))
+                    if exc.code in (401, 409):
+                        raise
+                    await asyncio.sleep(max(1, exc.retry_after))
+                except Exception:
+                    # No traceback, exception string, message, order or URL in the journal.
+                    self.store.once(
+                        "system",
+                        "handler:" + str(int(time.time()) // 3600),
+                        "Ошибка обработки команды. Откройте меню заново через /start.",
+                        self.admins,
+                    )
+
+        grouped = {}
+        for update in updates:
+            uid = (update.get("message") or {}).get("from", {}).get("id")
+            if uid in self.admins:
+                grouped.setdefault(uid, []).append(update)
+        await asyncio.gather(*(batch(items) for items in grouped.values()))
+        if updates:
+            self.store.offset(max(u["update_id"] for u in updates) + 1)
+
+    async def run(self):
+        self.store.check()
+        info = await self.api.verify()
+        bot_id = self.store.get("telegram_bot_id")
+        if bot_id and bot_id != info["id"]:
+            raise TelegramError("Токен принадлежит другому боту.")
+        self.store.set("telegram_bot_id", info["id"])
+        updates = await self.poll(timeout=0)
+        if self.store.recover():
+            self.store.enqueue(
+                [("plugins", "Найдены незавершённые операции. Сверьте результат вручную.")], self.admins
+            )
+        ready()
+        # The updater may still roll the database back. Do not send or acknowledge
+        # any new updates until it has committed the switch.
+        directory = update_check.directory()
+        while directory and (directory.parent / "hold").exists():
+            await asyncio.sleep(0.25)
+        self.sync_maintenance()
+        tasks = [asyncio.create_task(f()) for f in (self.monitor, self.settings_loop, self.notice_loop)]
         try:
             while True:
                 try:
-                    updates=await self.api.call("getUpdates",offset=self.store.offset(),timeout=20,allowed_updates=["message"],limit=20)
-                    by_admin={}
-                    for update in updates:
-                        uid=(update.get("message") or {}).get("from",{}).get("id")
-                        if uid in self.admins:
-                            by_admin.setdefault(uid,[]).append(update)
-                    # Preserve per-user order, process different administrators concurrently,
-                    # and advance offset only after the entire fetched batch is handled.
-                    await asyncio.gather(*(batch(items) for items in by_admin.values()))
                     if updates:
-                        self.store.offset(max(u["update_id"] for u in updates)+1)
-                    for task in (monitor,settings_task,notices_task):
+                        await self.dispatch(updates)
+                        updates = []
+                    for task in tasks:
                         if task.done():
                             task.result()
-                            raise RuntimeError("Background task stopped.")
+                            raise RuntimeError("Остановлен фоновый процесс.")
+                    updates = await self.poll()
                 except TelegramError as exc:
-                    if exc.code in (401,409): raise
-                    await asyncio.sleep(max(2,exc.retry_after))
+                    if exc.code in (401, 409):
+                        raise
+                    await asyncio.sleep(max(2, exc.retry_after))
         finally:
-            for task in (monitor,settings_task,notices_task): task.cancel()
-            await asyncio.gather(monitor,settings_task,notices_task,return_exceptions=True)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)

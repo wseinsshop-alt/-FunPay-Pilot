@@ -1,0 +1,160 @@
+"""Support ticket form, only for an explicitly authorised, fulfilled order.
+
+Adapted from Pilot 0.6.2. See docs/THIRD_PARTY_NOTICES.txt (Kewanmov).
+"""
+
+import http.cookiejar
+import json
+import re
+import time
+from html import escape
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+from .funpay import AccessDenied, Document, NoRedirect, PilotError, RateLimited
+from .market import require
+from .inventory import valid_order
+from .settings import MSK
+from datetime import datetime
+
+SUPPORT = "https://support.funpay.com"
+
+
+def request(opener, base, path, *, payload=None, headers=None):
+    if (base, path) not in {
+        (SUPPORT, "/"),
+        (SUPPORT, "/tickets/new/1"),
+        (SUPPORT, "/tickets/create/1"),
+    }:
+        raise PilotError("Неизвестный маршрут.")
+    try:
+        with opener.open(Request(base + path, data=payload, headers=headers or {}), timeout=15) as result:
+            raw = result.read(2_000_001)
+    except HTTPError as exc:
+        exc.close()
+        if exc.code == 429:
+            raise RateLimited((exc.headers or {}).get("Retry-After")) from None
+        if exc.code in (401, 403):
+            raise AccessDenied("Запрос отклонён или ограничен.") from None
+        raise PilotError("Не подтверждён результат запроса.") from None
+    except (URLError, TimeoutError, OSError, HTTPException):
+        raise PilotError("Не подтверждён результат запроса.") from None
+    if len(raw) > 2_000_000:
+        raise PilotError("Ответ слишком большой.")
+    return raw.decode("utf-8", errors="replace")
+
+
+def prepare_ticket(client, key, order):
+    require(client, "support")
+    if not valid_order(order.oid) or not order.safe_paid or str(client.account["id"]) != order.seller:
+        raise PilotError("Отправка не разрешена.")
+    # Exact support origin only, no redirect, no shared session with other hosts.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+        raise PilotError("Неверная сессия.")
+    jar = http.cookiejar.CookieJar()
+    for name, value in (("golden_key", key),):
+        jar.set_cookie(
+            http.cookiejar.Cookie(
+                0,
+                name,
+                value,
+                None,
+                False,
+                "support.funpay.com",
+                False,
+                False,
+                "/",
+                True,
+                True,
+                None,
+                True,
+                None,
+                None,
+                {},
+                False,
+            )
+        )
+    opener = build_opener(NoRedirect(), HTTPCookieProcessor(jar))
+    headers = {"User-Agent": client.agent}
+    home = Document(request(opener, SUPPORT, "/", headers=headers)).root.first(tag="body")
+    try:
+        csrf = json.loads(home.attrs["data-app-config"])["csrfToken"]
+        if not isinstance(csrf, str) or not csrf:
+            raise ValueError
+    except (AttributeError, KeyError, ValueError, TypeError):
+        raise PilotError("Сессия поддержки не подтверждена.") from None
+    form = Document(
+        request(
+            opener,
+            SUPPORT,
+            "/tickets/new/1",
+            headers={
+                **headers,
+                "X-CSRF-Token": csrf,
+                "Referer": SUPPORT + "/",
+            },
+        )
+    ).root
+    tokens = [x.attrs.get("value") for x in form.find(tag="input") if x.attrs.get("name") == "ticket[_token]"]
+    if len(tokens) != 1 or not tokens[0]:
+        raise PilotError("Форма обращения не подтверждена.")
+    return opener, tokens[0]
+
+
+def send_ticket(client, order, delivered, prepared):
+    require(client, "support")
+    if (
+        not order.safe_paid
+        or order.seller != str(client.account["id"])
+        or not valid_order(order.oid)
+        or type(delivered) is not int
+        or delivered <= 0
+        or time.time() - delivered < 86400
+    ):
+        raise PilotError("Заказ не подтверждён.")
+    opener, token = prepared
+    headers = {"User-Agent": client.agent}
+    order_id = order.oid
+    stamp = datetime.fromtimestamp(delivered, MSK).strftime("%d.%m.%Y %H:%M")
+    text = (
+        f"Здравствуйте! Прошу проверить заказ #{order_id}. "
+        f"Выдача отмечена продавцом {stamp} МСК. По данным FunPay заказ оплачен и ещё не завершён. "
+        "Прошу проверить исполнение и сообщить, нужны ли дополнительные сведения."
+    )
+    data = {
+        "ticket[fields][1]": client.account["username"],
+        "ticket[fields][2]": order_id,
+        "ticket[fields][3]": "2",
+        "ticket[fields][5]": "201",
+        "ticket[comment][body_html]": "<p>" + escape(text) + "</p>",
+        "ticket[comment][attachments]": "",
+        "ticket[_token]": token,
+    }
+    raw = request(
+        opener,
+        SUPPORT,
+        "/tickets/create/1",
+        payload=urlencode(data).encode(),
+        headers={
+            **headers,
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "Origin": SUPPORT,
+        },
+    )
+    try:
+        result = json.loads(raw)
+        if result.get("error"):
+            raise ValueError
+        url = urlsplit(result["action"]["url"])
+        if url.netloc not in ("", "support.funpay.com") or url.scheme not in ("", "https"):
+            raise ValueError
+        match = re.fullmatch(r"/tickets/(\d{1,20})/?", url.path)
+        if not match:
+            raise ValueError
+        return match[1]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise PilotError("Номер созданного обращения не подтверждён.") from None
