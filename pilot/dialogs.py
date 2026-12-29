@@ -87,12 +87,7 @@ class Dialogs:
         s = self.s
         selected = self.selected.get(uid)
         if t in (v.ADD, v.REPLACE):
-            if not adapter.permitted():
-                await self.show(
-                    uid,
-                    "Не отправляйте ключ. Разрешение на чтение аккаунта не подтверждено. Остальные настройки доступны.",
-                )
-            elif not adapter.chat_input_allowed():
+            if not adapter.chat_input_allowed():
                 await self.show(
                     uid,
                     "Ввод ключа через Telegram отключён. Администратор VPS может разрешить его в настройках службы (PILOT_KEY_CHAT).",
@@ -102,7 +97,7 @@ class Dialogs:
                     uid,
                     "gold_key",
                     "<b>🔑 Введите Golden Key</b>\nОтправьте новый ключ своего аккаунта одним сообщением. На ввод отводится 2 минуты. "
-                    "Бот сначала попытается удалить сообщение и только затем проверит ключ.\n"
+                    "Ключ сохраняется на VPS в зашифрованном виде. Бот сначала удалит сообщение.\n"
                     "В чатах ботов нет сквозного шифрования. Даже после удаления могут сохраниться копии. Для отмены нажмите «Назад».",
                     ttl=120,
                 )
@@ -294,11 +289,14 @@ class Dialogs:
                 await self.finish(uid, "Ввод ключа отключён. Настройки не изменены.", "gold")
                 return
             try:
-                snap = await asyncio.to_thread(adapter.replace_key, s, t.strip(), prompt.generation)
+                snap = await asyncio.to_thread(adapter.enter_key, s, t.strip(), prompt.generation)
             except PilotError as exc:
                 await self.show(uid, adapter.key_failure(exc) + " Прежний ключ сохранён без изменений.")
                 return
             self.key_changed.set()
+            if not snap:
+                await self.finish(uid, "✅ Ключ сохранён на VPS. Сетевое подключение не выполнялось.", "gold")
+                return
             await self.finish(
                 uid,
                 "✅ Аккаунт FunPay успешно подключён!\n"
