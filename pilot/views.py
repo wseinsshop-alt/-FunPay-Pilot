@@ -437,7 +437,7 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
     if page == "settings":
         return (
             f"<b>{SETTINGS}</b>\nУправление аккаунтом, оформлением и работой системы FunPay • Pilot.\n{SEP}\n"
-            f"├ FunPay: {status}\n├ VPS: 🟢 Активен\n├ Версия бота: {__version__}\n"
+            f"├ FunPay: {status}\n├ VPS: 🟢 Активен\n├ Golden Key: {'🟢 Сохранён' if adapter.key_configured(s) else '⚪ Не добавлен'}\n├ Версия бота: {__version__}\n"
             f"└ Спящий режим: {state(s.get('sleep', False))}\n{SEP}\nВыберите необходимый раздел в меню ниже.",
             [[nav(GOLD), nav(BRAND)], [nav(UPDATE), nav(NOTIFY)], [nav(SLEEP), nav(RESET)], *tail],
         )
@@ -449,11 +449,11 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
             ),
             "account": (
                 ACCOUNT,
-                "Добро пожаловать в раздел автоматизации аккаунта!\n\nЗдесь вы можете настроить локальные напоминания, черновики и уведомления.",
+                "Управление плагинами аккаунта.\n\nВыберите нужную функцию, настройте её параметры и включите.",
             ),
             "sales": (
                 SALES,
-                "Добро пожаловать в раздел автоматизации продаж!\n\nЗдесь вы можете управлять складами, привязывать товары к лотам и учитывать ручную выдачу.",
+                "Управление товарами и заказами.\n\nСоздавайте склады, привязывайте лоты и проверяйте состояние выдачи.",
             ),
         }[page]
         names = [(p, n) for p, (n, cat) in PLUGINS.items() if page == "plugins" or cat == page]
