@@ -21,20 +21,21 @@ def fetch(key):
         raise PilotError("Профиль не подтверждён.")
     snap={"id":profile["id"],"account":profile["username"],"observed_at":int(time.time())}
     if profile.get("balance"): snap["balance"]=profile["balance"]
-    try:
-        details=client.details()
-        for k in ("balance","available","currency","rating"):
-            if details.get(k) is not None and details.get(k)!="":
-                snap[k]=details[k]
-        rating=client.rating()
-        if rating: snap["rating"]=rating
-        orders=client.orders()
-        if orders:
-            snap.update(order_counts(orders))
-            snap["scope"]="page"
-    except (AccessDenied,TemporaryError):
-        raise
-    except PilotError:
-        # Keep a verified profile; unknown optional fields are not set to zero.
-        pass
+    for operation in ("details","rating","orders"):
+        try:
+            result=getattr(client,operation)()
+            if operation=="details":
+                for k in ("balance","available","currency","rating"):
+                    if result.get(k) is not None and result.get(k)!="":
+                        snap[k]=result[k]
+            elif operation=="rating" and result:
+                snap["rating"]=result
+            elif operation=="orders" and result:
+                snap.update(order_counts(result))
+                snap["scope"]="page"
+        except (AccessDenied,TemporaryError):
+            raise
+        except PilotError:
+            # One missing optional field must not suppress the other reads.
+            continue
     return snap

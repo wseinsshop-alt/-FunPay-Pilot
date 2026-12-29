@@ -43,3 +43,17 @@ class Core(unittest.TestCase):
         data='<body data-app-data=\'{"userId":42,"csrf-token":"fixture"}\'><a class="user-link-name">Fixture</a></body>'
         p,_=parse_account(data)
         self.assertEqual(p["id"],42)
+
+    def test_independent_optional_reads(self):
+        from pilot.funpay import PilotError
+        with patch.dict(os.environ,{"PILOT_READ_ALLOWED":"1"}),patch("pilot.connection.FunPayClient") as factory:
+            client=factory.return_value
+            client.profile.return_value={"id":42,"username":"Fixture","balance":"0 ₽"}
+            client.details.side_effect=PilotError("fixture")
+            client.rating.return_value="4.9"
+            client.orders.return_value=[]
+            snap=connection.fetch("synthetic"*4)
+            self.assertEqual(snap["rating"],"4.9")
+            self.assertEqual(snap["balance"],"0 ₽")
+            client.orders.assert_called_once()
+            self.assertNotIn("total",snap)

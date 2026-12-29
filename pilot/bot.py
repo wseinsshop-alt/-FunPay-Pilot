@@ -2,7 +2,7 @@
 import asyncio
 import time
 from . import ui, connection
-from .funpay import PilotError
+from .funpay import PilotError, TemporaryError
 from .telegram import TelegramError
 
 class Bot:
@@ -101,6 +101,9 @@ class Bot:
                     if snap["id"]!=old.get("id"):
                         raise ValueError("Профиль изменился.")
                     if self.store.refresh(revision,snap): self.connected=True
+                except TemporaryError:
+                    if self.store.read()[0]==revision:
+                        self.connected=False
                 except (PermissionError,ValueError,PilotError):
                     if self.store.read()[0]==revision:
                         self.connected=False
@@ -111,28 +114,33 @@ class Bot:
     async def run(self):
         await self.api.verify()
         monitor=asyncio.create_task(self.monitor())
-        queues={uid:asyncio.Queue(16) for uid in self.admins}
-        async def worker(q):
-            while True:
-                u=await q.get()
-                try: await self.handle(u)
-                except (TelegramError,ValueError,OSError): pass
-                finally: q.task_done()
-        workers=[asyncio.create_task(worker(q)) for q in queues.values()]
+        async def batch(items):
+            for update in items:
+                try:
+                    await self.handle(update)
+                except TelegramError as exc:
+                    if exc.code in (401,409): raise
+                    await asyncio.sleep(max(1,exc.retry_after))
         try:
             while True:
                 try:
                     updates=await self.api.call("getUpdates",offset=self.store.offset(),timeout=20,allowed_updates=["message"],limit=20)
+                    by_admin={}
                     for update in updates:
                         uid=(update.get("message") or {}).get("from",{}).get("id")
-                        if uid in queues:
-                            await queues[uid].put(update)
-                            await queues[uid].join()
-                        self.store.offset(update["update_id"]+1)
+                        if uid in self.admins:
+                            by_admin.setdefault(uid,[]).append(update)
+                    # Preserve per-user order, process different administrators concurrently,
+                    # and advance offset only after the entire fetched batch is handled.
+                    await asyncio.gather(*(batch(items) for items in by_admin.values()))
+                    if updates:
+                        self.store.offset(max(u["update_id"] for u in updates)+1)
+                    if monitor.done():
+                        monitor.result()
+                        raise RuntimeError("Account monitor stopped.")
                 except TelegramError as exc:
                     if exc.code in (401,409): raise
                     await asyncio.sleep(max(2,exc.retry_after))
         finally:
             monitor.cancel()
-            for w in workers: w.cancel()
-            await asyncio.gather(monitor,*workers,return_exceptions=True)
+            await asyncio.gather(monitor,return_exceptions=True)
