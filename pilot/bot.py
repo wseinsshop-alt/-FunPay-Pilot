@@ -4,6 +4,7 @@ import time
 from . import ui, connection, settings as cfg, branding, update_check
 from .funpay import PilotError, TemporaryError, AccessDenied
 from .telegram import TelegramError
+from .service import ready
 
 class Bot:
     def __init__(self, api, store, admins):
@@ -326,6 +327,7 @@ class Bot:
 
     async def run(self):
         await self.api.verify()
+        ready()
         monitor=asyncio.create_task(self.monitor())
         settings_task=asyncio.create_task(self.settings_loop())
         notices_task=asyncio.create_task(self.notice_loop())
