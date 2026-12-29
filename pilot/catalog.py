@@ -33,13 +33,13 @@ CATALOG = {
     "reminder": Plugin(
         "⏳ Автонапоминание",
         "account",
-        "Напоминание предназначено только покупателю. Отправка на FunPay пока не подключена.",
+        "Отправляет напоминание только покупателю после отмеченной доставки и проверки статуса заказа.",
         "Напоминаний",
     ),
     "support": Plugin(
         "🎫 Автообращение",
         "account",
-        "Готовит запрос сотруднику поддержки FunPay после выдачи и истечения времени ожидания. Отправка на FunPay пока не подключена.",
+        "Создаёт обращение в поддержку FunPay после выдачи, задержки и проверки статуса заказа.",
         "Срабатываний",
     ),
     "payout": Plugin(
@@ -108,10 +108,12 @@ def plugin_state(store, plugin):
     reason = missing(store, plugin)
     if reason:
         return "⏸ Пауза. " + reason
-    if plugin == "reminder":
-        return "⏸ Отправка покупателю не подключена"
-    if plugin == "support":
-        return "⏸ Отправка обращения в FunPay не подключена"
+    if plugin in {"reminder", "support"}:
+        from .external_orders import allowed
+
+        if not allowed(plugin):
+            return "⏸ Отправка не разрешена в настройках VPS"
+        return "🟢 Включён · проверка заказов перед отправкой"
     if (
         plugin == "raise"
         and not store.get("raise_interval")
