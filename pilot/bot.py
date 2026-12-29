@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from . import __version__
 from .store import PLUGINS, NOTICE
 from .workflows import Engine
-from .adapter import monitor, save_key
+from .adapter import monitor, save_key, key_configured
 from . import updater
 from .telegram import TelegramError
 
@@ -20,6 +20,16 @@ def nav(t): return (t,'primary')
 def state(v): return '🟢 Включён' if v else '🔴 Выключен'
 def line(label,value): return f'{label}: {value}'
 
+def display_time(value):
+    try:
+        dt=datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            return NODATA
+        return dt.astimezone(ZoneInfo('Europe/Moscow')).strftime('%d.%m.%Y %H:%M:%S МСК')
+    except (ValueError,TypeError):
+        return NODATA
+
+
 def render(s, page):
     enabled=sum(s.enabled(p) for p in PLUGINS)
     tail=[[nav(BACK)]]
@@ -31,7 +41,7 @@ def render(s, page):
     val=lambda k:snapshot.get(k,NODATA)
     if page=='home':
         total=val('total')
-        return (f'✈️ FunPay • Pilot\nДобро пожаловать в панель управления!\n\n👤 Аккаунт: {snapshot.get("account","(не подключён)")}\n⭐ Рейтинг: {val("rating")}\n{SEP}\n💳 Финансы (сведения профиля или локальные)\n├ Баланс: {val("balance")}\n├ Доступно к выводу: {val("available")}\n└ Валюта: {val("currency")}\n\n📦 Заказы\n├ Активные: {val("active")}\n├ Завершённые: {val("completed")}\n├ Отменённые: {val("cancelled")}\n└ Всего: {total}\n\n🔌 Система\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n└ Активные локальные плагины: {enabled}\n{SEP}\n🕒 Источник: {snapshot.get("observed_at",NODATA)}', [[MENU,SETTINGS]])
+        return (f'✈️ FunPay • Pilot\nДобро пожаловать в панель управления!\n\n👤 Аккаунт: {snapshot.get("account","(не подключён)")}\n⭐ Рейтинг: {val("rating")}\n{SEP}\n💳 Финансы (сведения профиля или локальные)\n├ Баланс: {val("balance")}\n├ Доступно к выводу: {val("available")}\n└ Валюта: {val("currency")}\n\n📦 Заказы (загруженная страница)\n├ Активные: {val("active")}\n├ Завершённые: {val("completed")}\n├ Отменённые: {val("cancelled")}\n├ Прочие: {val("unknown")}\n└ Всего: {total}\n\n🔌 Система\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n└ Активные локальные плагины: {enabled}\n{SEP}\n🕒 Обновлено: {display_time(snapshot.get("observed_at"))}', [[MENU,SETTINGS]])
     if page=='settings':
         return (f'⚙️ Настройки\n{SEP}\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n├ Версия бота: {__version__}\n└ Спящий режим: {state(s.get("sleep",False))}', [[nav(GOLD),nav('🎨 Оформление')],[nav('🔄 Обновление'),nav('🔔 Уведомления')],[nav(SLEEP),nav('🗑 Сброс')]]+tail)
     if page=='plugins':
@@ -66,11 +76,18 @@ def render(s, page):
     if page=='sleep':
         return SLEEP+'\n'+SEP+'\nСтатус: '+state(s.get('sleep',False))+'\nРасписание: '+str(s.get('sleep_schedule','не настроено'))+'\nЛокальные напоминания приостанавливаются; лоты не изменяются.',[[('☀️ Выключить сейчас','danger') if s.get('sleep',False) else ('🌙 Включить сейчас','success')],[nav('🕒 Расписание')]]+tail
     if page=='reset': return '🗑 Сброс\n'+SEP+'\nСброс статистики сохраняет настройки. Заводской сброс удаляет локальные данные. Полная отвязка выполняется только на VPS.',[[('📊 Сброс статистики','danger')],[('♻️ Заводской сброс','danger')],[('🚫 Полная отвязка','danger')]]+tail
-    if page=='gold': return GOLD+'\n'+SEP+'\n'+status+'\n'+str(live.get('reason','Ключ не настроен.'))+'\nБезопаснее вводить ключ на VPS. Чаты ботов не имеют сквозного шифрования.',[[nav('🔑 Заменить ключ')],[('🚫 Отключить ключ','danger')]]+tail
-    if page=='branding': return '🎨 Оформление\nНедоступно до подтверждённого подключения и прав на изображение.',[[nav(GOLD)]]+tail
+    if page=='gold':
+        configured=key_configured(s)
+        button='🔑 Заменить ключ' if configured else '➕ Добавить ключ'
+        rows=[[(button,'success')]]
+        if configured: rows+=[[('🚫 Отключить ключ','danger')]]
+        return GOLD+'\n'+SEP+'\n'+status+'\n'+str(live.get('reason','Ключ не настроен.'))+'\nБезопаснее вводить ключ на VPS. Чаты ботов не имеют сквозного шифрования.',rows+tail
+    if page=='branding':
+        return '🎨 Оформление\nИмя: FunPay • Pilot\nОписание: независимая панель управления.\nАватарку можно установить в BotFather.',[[nav('🎨 Применить имя и описание')]]+tail
     if page=='update':
         remote=s.get('remote_version','не проверено')
-        available=remote!='не проверено' and updater.update_available(remote)
+        try: available=remote!='не проверено' and updater.update_available(remote)
+        except (ValueError,TypeError): remote='не проверено';available=False
         text='🔄 Обновление\nТекущая версия: '+__version__+'\nВерсия GitHub: '+remote+'\n'+updater.status()
         return text,([[('⬇️ Обновить сейчас','success')]] if available else [])+[[nav('🔄 Проверить версию')]]+tail
     if page=='tickets':
@@ -171,10 +188,17 @@ class Bot:
         elif t=='⬇️ Обновить сейчас' and page=='update':
             if updater.request_update():await self.api.send(uid,'Запрос принят. Установка, тесты и перезапуск выполняются службой VPS. Результат — в меню обновления.')
             else:await self.api.send(uid,'Запрос уже ожидает обработки.')
-        elif t=='🔑 Заменить ключ' and page=='gold':
+        elif t in ('➕ Добавить ключ','🔑 Заменить ключ') and page=='gold':
             await self.prompt(uid,'gold_key','Вводите только новый ключ своего аккаунта. Telegram-боты не имеют сквозного шифрования; безопаснее вводить через VPS. Сообщение будет удалено по возможности. Назад — отмена.');return
         elif t=='🚫 Отключить ключ' and page=='gold':
             self.s.set('funpay_key_cipher','');self.s.set('funpay_live',{'connected':False,'reason':'Ключ отключён.'});self.key_changed.set()
+        elif t=='🎨 Применить имя и описание' and page=='branding':
+            try:
+                await self.api.call('setMyName',name='FunPay • Pilot')
+                await self.api.call('setMyDescription',description='Независимая панель управления и мониторинга. Не является официальным ботом FunPay.')
+                await self.api.send(uid,'✅ Имя и описание установлены.')
+            except TelegramError:
+                await self.api.send(uid,'Не удалось завершить оформление. Проверьте настройки в BotFather.')
         elif t in pages:self.pages[uid]=pages[t]
         elif t in (ON,OFF) and page in PLUGINS:self.s.toggle(page)
         elif t in METHODS:self.s.set('payout_method',t)
