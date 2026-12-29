@@ -608,15 +608,20 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
         rows = [[yes(REPLACE if configured else ADD)]]
         if configured:
             rows.append([no(DISCONNECT)])
-        reason = live.get("reason", "Ключ не настроен." if not configured else "Проверка подключения.")
-        if not adapter.permitted():
-            reason = "Доступ к аккаунту не разрешён. Пока можно пользоваться локальными функциями бота."
+        key_status = "🟢 Сохранён" if configured else "⚪ Не добавлен"
+        if adapter.local_key_pending(s):
+            connection = "⚪ Не проверен"
+        else:
+            connection = status
+        reason = live.get("reason", "") if adapter.permitted() else "Локальный режим · без запросов к FunPay."
         return (
-            f"<b>{GOLD}</b>\n{SEP}\nFunPay: {status}\n{esc(reason, 240)}\n"
+            f"<b>{GOLD}</b>\n{SEP}\n"
+            f"├ Ключ: {key_status}\n└ FunPay: {connection}\n\n"
+            + (esc(reason, 240) + "\n\n" if reason else "")
             + (
-                "Нажмите кнопку ниже и отправьте ключ только после приглашения бота."
+                "Нажмите «Заменить ключ» или «Добавить ключ». Ключ хранится на VPS в зашифрованном виде."
                 if adapter.chat_input_allowed()
-                else "Ввод ключа через Telegram отключён в настройках VPS."
+                else "Ввод в Telegram отключён. Введите ключ в терминале VPS: funpay-pilot-ctl key."
             ),
             rows + tail,
         )
