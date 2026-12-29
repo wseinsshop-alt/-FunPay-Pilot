@@ -13,7 +13,9 @@ class Core(unittest.TestCase):
     def test_home(self):
         text,rows=ui.render("home")
         self.assertEqual(keyboard(rows)["keyboard"],[[{"text":ui.MENU},{"text":ui.SETTINGS}]])
-        self.assertIn("Баланс: (нет данных)",text)
+        self.assertNotIn("Баланс:",text)
+        self.assertNotIn("Рейтинг:",text)
+        self.assertNotIn("📦 Заказы",text)
         self.assertIn("FunPay: 🔴 Неактивен",text)
     def test_zero_and_escape(self):
         text,_=ui.render("home",{"balance":0,"account":"<x>"})
@@ -50,10 +52,10 @@ class Core(unittest.TestCase):
             client=factory.return_value
             client.profile.return_value={"id":42,"username":"Fixture","balance":"0 ₽"}
             client.details.side_effect=PilotError("fixture")
-            client.rating.return_value="4.9"
             client.orders.return_value=[]
             snap=connection.fetch("synthetic"*4)
-            self.assertEqual(snap["rating"],"4.9")
+            self.assertNotIn("rating",snap)
+            client.rating.assert_not_called()
             self.assertEqual(snap["balance"],"0 ₽")
             client.orders.assert_called_once()
             self.assertNotIn("total",snap)
@@ -85,3 +87,34 @@ class Core(unittest.TestCase):
         from pilot.funpay import parse_lot_balance
         data='<body data-app-data=\'{"userId":42}\'><div class="user-link-name">Fixture</div><select name="method" data-balance-total-rub="100" data-balance-rub="0"></select></body>'
         self.assertEqual(parse_lot_balance(data,42),{"balances":{"RUB":"100"},"available_balances":{"RUB":"0"}})
+
+
+    def test_dashboard_only_confirmed_fields(self):
+        text, rows = ui.render("home", {"id": 42, "account": "Fixture", "rating": "", "active": 0,
+                                  "balances": {"RUB": "0", "USD": None},
+                                  "currency": "RUB", "scope": "page"}, connected=True)
+        self.assertIn("🆔 ID: 42", text)
+        self.assertIn("Баланс: 0 ₽", text)
+        self.assertIn("Активные: 0", text)
+        self.assertNotIn("Доступно к выводу:", text)
+        self.assertNotIn("Рейтинг:", text)
+        self.assertNotIn("Завершённые:", text)
+        self.assertNotIn("(нет данных)", text)
+        self.assertEqual(rows, [[ui.MENU, ui.SETTINGS]])
+        self.assertNotIn("Рейтинг", ui.connection_success({"id": 42, "account": "Fixture"}))
+
+    def test_page_statistics_and_missing_fields(self):
+        from pilot.profile_stats import page_stats
+        rows = [
+            {"id": "A", "status": "closed", "date": "2 часа назад", "price": "25 ₽"},
+            {"id": "B", "status": "closed", "date": "1 day ago", "price": "5 $"},
+            {"id": "C", "status": "refunded", "date": "unknown", "price": ""},
+        ]
+        stats = page_stats(rows + rows)
+        self.assertEqual(stats["completed"]["day"], {"count": 1, "amounts": {"RUB": "25"}})
+        self.assertEqual(stats["completed"]["page"]["count"], 2)
+        self.assertEqual(stats["cancelled"], {"page": {"count": 1}})
+        text, _ = ui.render("home", {"sales_stats": stats}, connected=True)
+        self.assertIn("За 24 часа: 1 · 25 ₽", text)
+        self.assertIn("На странице: 2 · 25 ₽, 5 $", text)
+        self.assertNotIn("За всё время", text)

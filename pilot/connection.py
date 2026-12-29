@@ -3,6 +3,7 @@ import os
 import re
 import time
 from .funpay import FunPayClient, AccessDenied, TemporaryError, PilotError, order_counts
+from .profile_stats import page_stats
 def allowed():
     return os.environ.get("PILOT_READ_ALLOWED") == "1"
 def normalize(key):
@@ -21,18 +22,17 @@ def fetch(key):
         raise PilotError("Профиль не подтверждён.")
     snap={"id":profile["id"],"account":profile["username"],"observed_at":int(time.time())}
     if profile.get("balance"): snap["balance"]=profile["balance"]
-    for operation in ("details","rating","orders"):
+    for operation in ("details","orders"):
         try:
             result=getattr(client,operation)()
             if operation=="details":
-                for k in ("balance","available","currency","rating","balances","available_balances"):
+                for k in ("balance","available","currency","balances","available_balances"):
                     if result.get(k) is not None and result.get(k)!="":
                         snap[k]=result[k]
-            elif operation=="rating" and result:
-                snap["rating"]=result
             elif operation=="orders" and result:
                 snap.update(order_counts(result))
                 snap["scope"]="page"
+                snap["sales_stats"]=page_stats(result)
         except (AccessDenied,TemporaryError):
             raise
         except PilotError:

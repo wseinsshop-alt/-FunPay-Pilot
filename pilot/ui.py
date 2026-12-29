@@ -47,6 +47,51 @@ def money_text(snap, field, fallback):
     return show_value(snap.get(fallback))
 
 
+def present(value):
+    return value is not None and value != "" and not isinstance(value, bool)
+
+
+def section(title, rows):
+    rows = [(label, value) for label, value in rows if present(value)]
+    if not rows:
+        return ""
+    return title + "\n" + "\n".join(
+        ("└ " if i == len(rows) - 1 else "├ ") + label + ": " + str(value)
+        for i, (label, value) in enumerate(rows)
+    )
+
+
+def optional_money(snap, field, fallback):
+    result = money_text(snap, field, fallback)
+    return None if result == "(нет данных)" else result
+
+
+def connection_success(snap):
+    lines = ["✅ Аккаунт FunPay успешно подключён!", SEP]
+    if present(snap.get("account")):
+        lines.append("👤 Аккаунт: " + show_value(snap["account"]))
+    if present(snap.get("id")):
+        lines.append("🆔 ID: " + show_value(snap["id"]))
+    lines.append("🔌 Статус: 🟢 Активен")
+    return "\n".join(lines)
+
+
+def statistics_section(snap, key, title):
+    group = snap.get("sales_stats", {}).get(key, {})
+    rows = []
+    for period, label in (("day", "За 24 часа"), ("week", "За 7 дней"),
+                          ("month", "За 30 дней"), ("page", "На странице")):
+        item = group.get(period, {})
+        if type(item.get("count")) is not int:
+            continue
+        count = str(item["count"])
+        amounts = optional_money(item, "amounts", "amount")
+        if amounts is not None:
+            count += " · " + amounts
+        rows.append((label, count))
+    return section(title + " · загруженная страница", rows)
+
+
 def render(page, snap=None, *, connected=False, configured=False, read_allowed=False):
     snap = snap or {}
     tail = [[nav(BACK)]]
@@ -55,32 +100,34 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         account = escape(str(snap.get("account") or "(не подключён)")[:100])
         if snap.get("account") and not connected:
             account += " · сохранённый снимок"
-        dt = datetime.fromtimestamp(snap.get("observed_at") or datetime.now().timestamp(), ZoneInfo("Europe/Moscow"))
-        stamp = dt.strftime("%d.%m.%Y %H:%M:%S МСК")
-        score = show_value(snap.get("rating"))
-        if snap.get("rating") is not None:
-            try:
-                n = float(snap["rating"])
-                if 0 < n <= 5:
-                    score = f"{n:g}/5 · " + "★" * round(n) + "☆" * (5-round(n))
-            except (TypeError, ValueError):
-                pass
-        money = money_text(snap, "balances", "balance")
-        scope = " (загруженная страница)" if snap.get("scope") == "page" else ""
-        return (
-            f"<b>✈️ FunPay • Pilot</b>\nДобро пожаловать в панель управления!\n\n"
-            f"👤 Аккаунт: {account}\n⭐ Рейтинг: {score}\n{SEP}\n"
-            f"<b>💳 Финансы</b>\n├ Баланс: {money}\n"
-            f"├ Доступно к выводу: {money_text(snap, 'available_balances', 'available')}\n"
-            f"└ Валюта: {show_value(snap.get('currency'))}\n\n"
-            f"<b>📦 Заказы{scope}</b>\n├ Активные: {show_value(snap.get('active'))}\n"
-            f"├ Завершённые: {show_value(snap.get('completed'))}\n"
-            f"├ Отменённые: {show_value(snap.get('cancelled'))}\n"
-            f"└ Всего: {show_value(snap.get('total'))}\n\n"
-            f"<b>🔌 Система</b>\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n"
-            f"└ Активные плагины: 0\n{SEP}\n🕒 Обновлено: {stamp}",
-            [[MENU,SETTINGS]],
-        )
+        lines = [
+            "<b>✈️ FunPay • Pilot</b>\nДобро пожаловать в панель управления!",
+            "👤 Аккаунт: " + account,
+        ]
+        if present(snap.get("id")):
+            lines[-1] += "\n🆔 ID: " + show_value(snap["id"])
+        finance = section("<b>💳 Финансы</b>", [
+            ("Баланс", optional_money(snap, "balances", "balance")),
+            ("Доступно к выводу", optional_money(snap, "available_balances", "available")),
+            ("Валюта", show_value(snap["currency"]) if present(snap.get("currency")) else None),
+        ])
+        scope = " · загруженная страница" if snap.get("scope") == "page" else ""
+        orders = section("<b>📦 Заказы" + scope + "</b>", [
+            (label, show_value(snap[key]) if type(snap.get(key)) is int else None)
+            for key, label in (("active", "Активные"), ("completed", "Завершённые"),
+                               ("cancelled", "Отменённые"), ("unknown", "Прочие"), ("total", "Всего"))
+            if key != "unknown" or snap.get("unknown", 0) > 0
+        ])
+        lines[-1] += "\n" + SEP
+        lines.extend(block for block in (finance, orders,
+                     statistics_section(snap, "completed", "<b>📈 Продажи</b>"),
+                     statistics_section(snap, "cancelled", "<b>↩️ Возвраты / отмены</b>")) if block)
+        system = "<b>🔌 Система</b>\n├ FunPay: " + status + "\n├ VPS: 🟢 Активен\n└ Активные плагины: 0"
+        if type(snap.get("observed_at")) in (int, float):
+            stamp = datetime.fromtimestamp(snap["observed_at"], ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M:%S МСК")
+            system += "\n" + SEP + "\n🕒 Обновлено: " + stamp
+        lines.append(system)
+        return "\n\n".join(lines), [[MENU, SETTINGS]]
     if page == "settings":
         return (
             f"<b>{SETTINGS}</b>\nУправление аккаунтом, оформлением и работой системы FunPay • Pilot.\n{SEP}\n"

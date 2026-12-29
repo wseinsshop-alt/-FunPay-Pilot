@@ -73,11 +73,8 @@ class Bot:
                     return
                 self.connected=True
                 self.pending.pop(uid,None)
-                from html import escape
-                await self.show(uid,"✅ Аккаунт FunPay успешно подключён!\n"+ui.SEP+
-                                "\n👤 Аккаунт: "+escape(snap["account"])+
-                                "\n⭐ Рейтинг: "+ui.show_value(snap.get("rating"))+
-                                "\n🔌 Статус: 🟢 Активен")
+                self.pages[uid]="home"
+                await self.show(uid,ui.connection_success(snap))
                 return
             cleanup=asyncio.create_task(self.delete(uid,m.get("message_id")))
             try:
