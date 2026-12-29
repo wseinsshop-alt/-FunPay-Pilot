@@ -103,6 +103,7 @@ class Telegram:
             raise InputError("Некорректный токен Telegram")
         self.token = token
         self.opener = build_opener(NoRedirect())
+        self.styled_keyboard = True
 
     def _call(self, method, params):
         if not re.fullmatch("[A-Za-z]+", method):
@@ -157,7 +158,7 @@ class Telegram:
             "link_preview_options": {"is_disabled": True},
         }
         if rows is not None:
-            args.update(reply_markup=keyboard(rows), parse_mode="HTML")
+            args.update(reply_markup=keyboard(rows, styled=self.styled_keyboard), parse_mode="HTML")
         try:
             return await self.call("sendMessage", **args)
         except TelegramError as exc:
@@ -166,7 +167,9 @@ class Telegram:
             if not any("style" in b for row in args["reply_markup"]["keyboard"] for b in row):
                 raise
             args["reply_markup"] = keyboard(rows, styled=False)
-            return await self.call("sendMessage", **args)
+            result = await self.call("sendMessage", **args)
+            self.styled_keyboard = False
+            return result
 
     def _download(self, path):
         if not isinstance(path, str) or not re.fullmatch(
