@@ -130,7 +130,8 @@ def systemctl(*args, check=True):
 
 
 def process(
-    user, argv, *, cwd="/", env=None, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120
+    user, argv, *, cwd="/", env=None, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL, timeout=120
 ):
     identity = pwd.getpwnam(user)
     if not identity.pw_uid:
@@ -139,7 +140,7 @@ def process(
         argv,
         stdin=stdin,
         stdout=stdout,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr,
         cwd=cwd,
         env={**SAFE_ENV, **(env or {})},
         timeout=timeout,
@@ -236,6 +237,8 @@ def test_release(path):
             "nobody",
             [python(), "-I", "-B", "deploy/offline.py"],
             cwd=path,
+            stdout=None,
+            stderr=None,
             timeout=150,
         )
         if (path / "assets/avatar.jpg").exists():
