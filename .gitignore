@@ -6,3 +6,10 @@ data/
 *.key
 *.env
 assets/avatar.jpg
+.ruff_cache/
+.coverage*
+.env*
+*.enc
+*.log
+*.request
+*.bak

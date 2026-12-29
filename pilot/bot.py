@@ -1,240 +1,445 @@
 """Private Telegram UI. Marketplace actions are never simulated as successes."""
-import asyncio, logging, re, sqlite3, time
-from decimal import Decimal, InvalidOperation
-from datetime import datetime
-from zoneinfo import ZoneInfo
-from . import __version__
-from .store import PLUGINS, NOTICE
-from .workflows import Engine
-from .adapter import monitor, save_key, key_configured
-from . import updater
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import tempfile
+import time
+
+from . import __version__, adapter, branding, updater
+from . import views as v
+from .catalog import NOTICES, PLUGINS, available_methods, missing
+from .dialogs import Dialogs
+from .errors import InputError
+from .release import ReleaseError
 from .telegram import TelegramError
+from .views import BACK as BACK
+from .views import MENU as MENU
+from .views import SETTINGS as SETTINGS
+from .views import display_time as display_time
+from .views import render
+from .workflows import Engine, notice_kind
 
-LOG=logging.getLogger('pilot')
-BACK='◀️ Назад'; MENU='🧩 Плагины'; SETTINGS='⚙️ Настройки'; ACCOUNT='👤 Аккаунт'; SALES='🛍 Продажи'
-ON='🟢 Включить'; OFF='🔴 Выключить'; GOLD='🔑 Golden Key'; SLEEP='🌙 Спящий режим'; STOCK='📦 Склады'; BIND='🔗 Привязка лотов'
-METHODS=['💳 Банковская карта','🏦 СБП','💵 USDT']; SEP='━━━━━━━━━━━━━━━━━━'
-NODATA='(нет данных)'; OFFLINE='FunPay не подключён. Действия на сайте выполняются вручную.'
-
-def nav(t): return (t,'primary')
-def state(v): return '🟢 Включён' if v else '🔴 Выключен'
-def line(label,value): return f'{label}: {value}'
-
-def display_time(value):
-    try:
-        dt=datetime.fromisoformat(value)
-        if dt.tzinfo is None:
-            return NODATA
-        return dt.astimezone(ZoneInfo('Europe/Moscow')).strftime('%d.%m.%Y %H:%M:%S МСК')
-    except (ValueError,TypeError):
-        return NODATA
+LOG = logging.getLogger("pilot")
 
 
-def render(s, page):
-    enabled=sum(s.enabled(p) for p in PLUGINS)
-    tail=[[nav(BACK)]]
-    live=s.get('funpay_live',{})
-    connected=bool(live.get('connected') and time.time()-live.get('checked_at',0)<300)
-    status='🟢 Активен' if connected else '🔴 Неактивен'
-    snapshot=live.get('snapshot',{}) if connected else s.get('snapshot',{})
-    offline='FunPay подключён для чтения. Действия на сайте выполняются вручную.' if connected else OFFLINE
-    val=lambda k:snapshot.get(k,NODATA)
-    if page=='home':
-        total=val('total')
-        return (f'✈️ FunPay • Pilot\nДобро пожаловать в панель управления!\n\n👤 Аккаунт: {snapshot.get("account","(не подключён)")}\n⭐ Рейтинг: {val("rating")}\n{SEP}\n💳 Финансы (сведения профиля или локальные)\n├ Баланс: {val("balance")}\n├ Доступно к выводу: {val("available")}\n└ Валюта: {val("currency")}\n\n📦 Заказы (загруженная страница)\n├ Активные: {val("active")}\n├ Завершённые: {val("completed")}\n├ Отменённые: {val("cancelled")}\n├ Прочие: {val("unknown")}\n└ Всего: {total}\n\n🔌 Система\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n└ Активные локальные плагины: {enabled}\n{SEP}\n🕒 Обновлено: {display_time(snapshot.get("observed_at"))}', [[MENU,SETTINGS]])
-    if page=='settings':
-        return (f'⚙️ Настройки\n{SEP}\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n├ Версия бота: {__version__}\n└ Спящий режим: {state(s.get("sleep",False))}', [[nav(GOLD),nav('🎨 Оформление')],[nav('🔄 Обновление'),nav('🔔 Уведомления')],[nav(SLEEP),nav('🗑 Сброс')]]+tail)
-    if page=='plugins':
-        return (f'🧩 Плагины\nДобро пожаловать в центр автоматизации!\n{SEP}\n├ Всего плагинов: 6\n├ Активных: {enabled}\n└ Неактивных: {6-enabled}\n{offline}',[[nav(ACCOUNT),nav(SALES)]]+tail)
-    if page in ('account','sales'):
-        names=[(p,n) for p,(n,c) in PLUGINS.items() if c==page]; n=sum(s.enabled(p) for p,_ in names)
-        text=(ACCOUNT if page=='account' else SALES)+f'\n{SEP}\n├ Всего: {len(names)}\n├ Активных: {n}\n└ Неактивных: {len(names)-n}\n{offline}'
-        if page=='sales': text+=f'\n📦 Складов: {len(s.warehouses())}\nПривязок: {len(s.bindings())}\nВ наличии: {sum(w["available"] for w in s.warehouses())}'
-        return text,[[(name,'success' if s.enabled(p) else 'danger')] for p,name in names]+tail
-    if page in PLUGINS:
-        name=PLUGINS[page][0]; today,total=s.stats(page); text=f'{name}\n{SEP}\n├ Статус: {state(s.enabled(page))}\n├ Режим: локальные задачи\n├ Зафиксировано сегодня: {today}\n└ Всего: {total}\n{offline}'
-        rows=[[(OFF,'danger') if s.enabled(page) else (ON,'success')]]
-        if page=='raise': rows+=[[nav('🕒 Интервал поднятия')]];text+=f'\nИнтервал напоминания: {s.get("raise_interval","не задан")} мин.'
-        if page=='review': rows+=[[nav('📝 Настроить ответы')]]
-        if page=='delivery': rows+=[[nav(STOCK),nav(BIND)],[nav('📝 Шаблон выдачи')],[nav('📋 Резервы')]];text+=f'\nСкладов: {len(s.warehouses())}\nВ наличии: {sum(w["available"] for w in s.warehouses())}'
-        if page=='reminder': rows+=[[nav('🕒 Настроить интервал')],[nav('📝 Шаблон напоминания')]];text+=f'\nИнтервал: {s.get("reminder_interval","не задан")} мин.'
-        if page=='support': rows+=[[nav('🕒 Время ожидания')],[nav('📋 Мои обращения')]];text+=f'\nОжидание: {s.get("support_interval","не задано")} мин.'
-        if page=='payout': rows+=[[nav('💰 Минимальная сумма')],[nav('💳 Способы вывода')],[nav('📋 История выводов')]];text+=f'\nПорог: {s.get("payout_threshold","не задан")}\nДоступно (локальные сведения): {val("available")}\nСпособ: {s.get("payout_method","не выбран")}\nПереводы не выполняются.'
-        return text,rows+tail
-    if page=='stocks':
-        ws=s.warehouses(); text='📦 Склады\n'+SEP+'\n'+('\n'.join(f'#{w["id"]} {w["name"]} — {w["available"]} доступно, {w["reserved"]} резерв, {w["delivered"]} выдано' for w in ws[:40]) or 'Складов пока нет.')+'\nИмпорт кодов выполняется локально на VPS, не в Telegram.'
-        return text,[[nav('➕ Создать склад')],[nav('📋 Мои склады')],[nav('✏️ Переименовать склад')],[('🗑 Удалить склад','danger')]]+tail
-    if page=='bindings':
-        text=BIND+'\n'+SEP+'\n'+('\n'.join(f'Лот #{b["lot"]} → {b["name"]}' for b in s.bindings()[:50]) or 'Нет привязок.')+'\nПринадлежность лота проверяйте вручную.'
-        return text,[[nav('➕ Добавить привязку')],[nav('✏️ Изменить привязку')],[('🗑 Удалить привязку','danger')]]+tail
-    if page=='review_templates':
-        return '📝 Шаблоны отзывов\n'+SEP+'\n'+'\n'.join(f'{name}: {s.get("review:"+key,"не настроено")[:150]}' for key,name in [('positive','Положительные'),('neutral','Нейтральные'),('negative','Отрицательные')]),[[nav('🟢 Положительные')],[nav('🟡 Нейтральные')],[nav('🔴 Отрицательные')]]+tail
-    if page=='methods':
-        m=s.get('payout_method');return '💳 Способы вывода\n'+SEP+'\n'+'\n'.join(x+' — '+('🟢 выбран' if m==x else '🔴 не выбран') for x in METHODS)+'\nЛокальные предпочтения. Доступность не подтверждена.', [[(x,'success' if m==x else 'danger')] for x in METHODS]+tail
-    if page=='notices':
-        return '🔔 Уведомления\n'+SEP+'\n'+ '\n'.join(x+' — '+state(s.get('notice:'+x,True)) for x in NOTICE), [[(x,'success' if s.get('notice:'+x,True) else 'danger')] for x in NOTICE]+tail
-    if page=='sleep':
-        return SLEEP+'\n'+SEP+'\nСтатус: '+state(s.get('sleep',False))+'\nРасписание: '+str(s.get('sleep_schedule','не настроено'))+'\nЛокальные напоминания приостанавливаются; лоты не изменяются.',[[('☀️ Выключить сейчас','danger') if s.get('sleep',False) else ('🌙 Включить сейчас','success')],[nav('🕒 Расписание')]]+tail
-    if page=='reset': return '🗑 Сброс\n'+SEP+'\nСброс статистики сохраняет настройки. Заводской сброс удаляет локальные данные. Полная отвязка выполняется только на VPS.',[[('📊 Сброс статистики','danger')],[('♻️ Заводской сброс','danger')],[('🚫 Полная отвязка','danger')]]+tail
-    if page=='gold':
-        configured=key_configured(s)
-        button='🔑 Заменить ключ' if configured else '➕ Добавить ключ'
-        rows=[[(button,'success')]]
-        if configured: rows+=[[('🚫 Отключить ключ','danger')]]
-        return GOLD+'\n'+SEP+'\n'+status+'\n'+str(live.get('reason','Ключ не настроен.'))+'\nБезопаснее вводить ключ на VPS. Чаты ботов не имеют сквозного шифрования.',rows+tail
-    if page=='branding':
-        return '🎨 Оформление\nИмя: FunPay • Pilot\nОписание: независимая панель управления.\nАватарку можно установить в BotFather.',[[nav('🎨 Применить имя и описание')]]+tail
-    if page=='update':
-        remote=s.get('remote_version','не проверено')
-        try: available=remote!='не проверено' and updater.update_available(remote)
-        except (ValueError,TypeError): remote='не проверено';available=False
-        text='🔄 Обновление\nТекущая версия: '+__version__+'\nВерсия GitHub: '+remote+'\n'+updater.status()
-        return text,([[('⬇️ Обновить сейчас','success')]] if available else [])+[[nav('🔄 Проверить версию')]]+tail
-    if page=='tickets':
-        return '📋 Мои обращения\nЛокальные задачи (не отправленные обращения):\n'+ ('\n'.join(t['message'][:160] for t in s.tasks() if t['plugin']=='support') or 'Нет задач.')+'\nhttps://funpay.com/support/ticket',tail
-    if page=='history': return '📋 История выводов\nПодтверждённые операции недоступны. Переводы бот не выполняет.',tail
-    if page=='reserves': return '📋 Резервы\n'+('\n'.join(f'{r["order_id"]}: {r["qty"]} — {r["state"]}' for r in s.reservations()) or 'Нет резервов.')+'\nРезервирование и подтверждение доставки выполняются на VPS.',tail
-    return 'Меню недоступно.',tail
+def buttons(rows):
+    return {item[0] if isinstance(item, tuple) else item for row in rows for item in row}
 
-PARENT={'home':'home','settings':'home','plugins':'home','account':'plugins','sales':'plugins','stocks':'delivery','bindings':'delivery','review_templates':'review','methods':'payout','notices':'settings','sleep':'settings','reset':'settings','gold':'settings','branding':'settings','update':'settings','tickets':'support','history':'payout','reserves':'delivery'}
-PARENT.update({p:cat for p,(_,cat) in PLUGINS.items()})
 
-class Bot:
-    def __init__(self,store,api,admins):
-        self.s=store; self.api=api; self.admins=set(admins); self.engine=Engine(store)
-        self.pages={};self.pending={};self.messages={};self.key_changed=asyncio.Event()
-    async def show(self,uid):
-        page=self.pages.get(uid,'home');text,rows=render(self.s,page)
-        old=self.messages.get(uid)
-        if old:
-            try: await self.api.call('deleteMessage',chat_id=uid,message_id=old)
-            except TelegramError: pass
-        result=await self.api.send(uid,text,rows); self.messages[uid]=result['message_id']
-    async def prompt(self,uid,kind,text):
-        self.pending[uid]=(kind,time.monotonic()+300)
-        await self.api.send(uid,text,[[nav(BACK)]])
-    async def input(self,uid,kind,t):
-        s=self.s
-        if kind=='gold_key':
-            save_key(s,t.strip());self.key_changed.set()
-            await self.api.send(uid,'Ключ сохранён в зашифрованном виде. Проверяем подключение.')
-            await self.show(uid);return
-        if kind.startswith('template:'):
-            if not 1<=len(t)<=1500: raise ValueError('Шаблон: 1–1500 символов')
-            s.set(kind.removeprefix('template:'),t)
-        elif kind.endswith('_interval'):
-            n=int(t)
-            if not 1<=n<=10080: raise ValueError('Введите 1–10080 минут')
-            s.set(kind,n)
-            if kind=='raise_interval':s.set('raise_due',int(time.time())+n*60)
-        elif kind=='warehouse':s.warehouse(t)
-        elif kind=='rename':
-            w,name=t.split(maxsplit=1);s.rename(int(w),name)
-        elif kind=='delete_warehouse':
-            if not t.startswith('УДАЛИТЬ '):raise ValueError('Операция отменена')
-            s.delete_warehouse(int(t.split()[1]))
-        elif kind=='bind':
-            lot,w=t.split();s.bind(lot,int(w))
-        elif kind=='unbind':s.unbind(t)
-        elif kind=='threshold':
-            amount,currency=t.split();d=Decimal(amount.replace(',','.'))
-            if not d.is_finite() or not 0<d<=Decimal('1000000000') or d!=d.quantize(Decimal('.01')) or not re.fullmatch('[A-Z]{3}',currency):raise ValueError('Пример: 500.00 RUB')
-            s.set('payout_threshold',{'minor':int(d*100),'currency':currency})
-        elif kind=='schedule':
-            start,end,days=t.split();datetime.strptime(start,'%H:%M');datetime.strptime(end,'%H:%M')
-            ds=sorted({int(x)-1 for x in days.split(',')})
-            if not re.fullmatch(r'\d\d:\d\d',start) or not re.fullmatch(r'\d\d:\d\d',end) or start==end or not ds or any(x<0 or x>6 for x in ds):raise ValueError('Пример: 23:00 07:00 1,2,3,4,5,6,7')
-            s.set('sleep_schedule',{'start':start,'end':end,'days':ds})
-        elif kind=='reset_stats':
-            if t!='СБРОС':raise ValueError('Операция отменена')
-            s.reset_stats()
-        elif kind=='factory':
-            if t!='УДАЛИТЬ ЛОКАЛЬНЫЕ ДАННЫЕ':raise ValueError('Операция отменена')
-            await self.prompt(uid,'factory_confirm','Повторное подтверждение: напишите ПОДТВЕРЖДАЮ СБРОС');return
-        elif kind=='factory_confirm':
-            if t!='ПОДТВЕРЖДАЮ СБРОС':raise ValueError('Операция отменена')
-            s.factory_reset();self.pages[uid]='home'
-        else: raise ValueError('Неизвестная операция')
-        await self.api.send(uid,'✅ Локальные настройки сохранены.')
-        await self.show(uid)
-    async def handle(self,update):
-        m=update.get('message',{});uid=m.get('from',{}).get('id')
-        if uid not in self.admins or m.get('chat',{}).get('type')!='private' or m.get('chat',{}).get('id')!=uid:return
-        t=m.get('text','');page=self.pages.get(uid,'home')
-        if not t:return
-        if t=='/start':self.pending.pop(uid,None);self.pages[uid]='home';await self.show(uid);return
-        if t==BACK:
-            if self.pending.pop(uid,None) is None:self.pages[uid]=PARENT.get(page,'home')
-            await self.show(uid);return
+class Bot(Dialogs):
+    def __init__(self, store, api, admins):
+        self.s = store
+        self.api = api
+        self.admins = set(admins)
+        self.engine = Engine(store)
+        self.pages = {}
+        self.pending = {}
+        self.messages = {}
+        self.last_input = {}
+        self.last_view = {}
+        self.generation = {}
+        self.selected = {}
+        self.index = {}
+        self.return_to = {}
+        self.targets = {}
+        self.errors = {}
+        self.retry_fields = {}
+        self.key_changed = asyncio.Event()
+        self.lock = asyncio.Lock()
+
+    def move(self, uid, page, *, selected=None):
+        self.pages[uid] = page
+        self.index[uid] = 0
+        self.selected[uid] = selected
+        if page != "branding":
+            self.retry_fields.pop(uid, None)
+        if page != "update":
+            self.targets.pop(uid, None)
+            self.errors.pop(uid, None)
+
+    def view(self, uid):
         if uid in self.pending:
-            kind,until=self.pending.pop(uid)
-            if kind=='gold_key':
-                try:await self.api.call('deleteMessage',chat_id=uid,message_id=m['message_id'])
-                except (TelegramError,KeyError):await self.api.send(uid,'Не удалось удалить сообщение. Удалите его вручную; это не гарантирует уничтожения копий.')
-            if time.monotonic()>until:await self.api.send(uid,'Время ввода истекло.');await self.show(uid);return
-            try:await self.input(uid,kind,t)
-            except (ValueError,InvalidOperation,sqlite3.Error):await self.api.send(uid,'Некорректный ввод или конфликт данных. Повторите действие.');await self.show(uid)
-            return
-        _,rows=render(self.s,page); allowed={x[0] if isinstance(x,tuple) else x for row in rows for x in row}
-        if t not in allowed:await self.show(uid);return
-        pages={MENU:'plugins',SETTINGS:'settings',ACCOUNT:'account',SALES:'sales',GOLD:'gold','🎨 Оформление':'branding','🔄 Обновление':'update','🔔 Уведомления':'notices',SLEEP:'sleep','🗑 Сброс':'reset',STOCK:'stocks',BIND:'bindings','📝 Настроить ответы':'review_templates','💳 Способы вывода':'methods','📋 Мои обращения':'tickets','📋 История выводов':'history','📋 Резервы':'reserves','📋 Мои склады':'stocks'}
-        pages.update({n:p for p,(n,_) in PLUGINS.items()})
-        prompts={'➕ Создать склад':('warehouse','Введите название склада (до 60 символов).'),'✏️ Переименовать склад':('rename','Введите ID склада и новое название.'),'🗑 Удалить склад':('delete_warehouse','Для удаления склада без резервов введите УДАЛИТЬ ID.'),'➕ Добавить привязку':('bind','Введите ID лота и ID склада через пробел.'),'✏️ Изменить привязку':('bind','Введите ID лота и новый ID склада.'),'🗑 Удалить привязку':('unbind','Введите ID лота.'),'🕒 Интервал поднятия':('raise_interval','Интервал локального напоминания, минут.'),'🕒 Настроить интервал':('reminder_interval','Введите интервал в минутах.'),'🕒 Время ожидания':('support_interval','Введите время ожидания в минутах.'),'📝 Шаблон выдачи':('template:delivery_template','Введите шаблон (не отправляйте реальные коды).'),'📝 Шаблон напоминания':('template:reminder_template','Введите шаблон напоминания.'),'🟢 Положительные':('template:review:positive','Введите текст.'),'🟡 Нейтральные':('template:review:neutral','Введите текст.'),'🔴 Отрицательные':('template:review:negative','Введите текст.'),'💰 Минимальная сумма':('threshold','Введите порог и валюту, например 500.00 RUB.'),'🕒 Расписание':('schedule','МСК. Начало конец дни: 23:00 07:00 1,2,3,4,5,6,7'),'📊 Сброс статистики':('reset_stats','Введите СБРОС для подтверждения.'),'♻️ Заводской сброс':('factory','Локальные данные будут удалены. Введите УДАЛИТЬ ЛОКАЛЬНЫЕ ДАННЫЕ.')}
-        if t in ('🔄 Обновление','🔄 Проверить версию'):
-            self.pages[uid]='update'
-            try:self.s.set('remote_version',await asyncio.to_thread(updater.latest_version))
-            except (OSError,ValueError):
-                self.s.set('remote_version','не проверено');await self.api.send(uid,'GitHub недоступен. Повторите проверку позже.')
-        elif t=='⬇️ Обновить сейчас' and page=='update':
-            if updater.request_update():await self.api.send(uid,'Запрос принят. Установка, тесты и перезапуск выполняются службой VPS. Результат — в меню обновления.')
-            else:await self.api.send(uid,'Запрос уже ожидает обработки.')
-        elif t in ('➕ Добавить ключ','🔑 Заменить ключ') and page=='gold':
-            await self.prompt(uid,'gold_key','Вводите только новый ключ своего аккаунта. Telegram-боты не имеют сквозного шифрования; безопаснее вводить через VPS. Сообщение будет удалено по возможности. Назад — отмена.');return
-        elif t=='🚫 Отключить ключ' and page=='gold':
-            self.s.set('funpay_key_cipher','');self.s.set('funpay_live',{'connected':False,'reason':'Ключ отключён.'});self.key_changed.set()
-        elif t=='🎨 Применить имя и описание' and page=='branding':
-            try:
-                await self.api.call('setMyName',name='FunPay • Pilot')
-                await self.api.call('setMyDescription',description='Независимая панель управления и мониторинга. Не является официальным ботом FunPay.')
-                await self.api.send(uid,'✅ Имя и описание установлены.')
-            except TelegramError:
-                await self.api.send(uid,'Не удалось завершить оформление. Проверьте настройки в BotFather.')
-        elif t in pages:self.pages[uid]=pages[t]
-        elif t in (ON,OFF) and page in PLUGINS:self.s.toggle(page)
-        elif t in METHODS:self.s.set('payout_method',t)
-        elif t in NOTICE:self.s.set('notice:'+t,not self.s.get('notice:'+t,True))
-        elif t in ('🌙 Включить сейчас','☀️ Выключить сейчас'):
-            self.s.set('sleep_schedule',None);self.s.set('sleep',t.startswith('🌙'))
-        elif t in prompts:await self.prompt(uid,*prompts[t]);return
-        elif t=='🚫 Полная отвязка':await self.api.send(uid,'Для локального удаления используйте скрипт uninstall.sh на VPS. Действия на FunPay не выполняются.')
-        await self.show(uid)
-    async def run(self,stop):
-        info=await self.api.call('getMe')
-        webhook=await self.api.call('getWebhookInfo')
-        if webhook.get('url'):raise RuntimeError('Webhook уже настроен; не удалён')
-        LOG.info('Telegram подключён: @%s',info.get('username',''))
-        offset=self.s.get('telegram_offset',None)
-        watch=asyncio.create_task(monitor(self.s,self.api,self.admins,stop,self.key_changed))
+            p = self.pending[uid]
+            return p.text, p.rows
+        return render(
+            self.s,
+            self.pages.get(uid, "home"),
+            uid,
+            index=self.index.get(uid, 0),
+            selected=self.selected.get(uid),
+            target=self.targets.get(uid),
+            check_error=self.errors.get(uid, ""),
+            retry=bool(self.retry_fields.get(uid)),
+        )
+
+    async def delete(self, uid, mid):
+        if not mid:
+            return False
         try:
-            await self._poll(stop,offset)
+            return await self.api.call("deleteMessage", chat_id=uid, message_id=mid) is True
+        except TelegramError:
+            return False
+
+    async def show(self, uid, note=""):
+        if uid not in self.admins:
+            return
+        try:
+            text, rows = self.view(uid)
+        except ValueError:
+            self.move(uid, "home")
+            text, rows = self.view(uid)
+            note = "Данные изменились. Открыто главное меню."
+        if note:
+            text = v.esc(note, 650) + "\n\n" + text
+        old = self.messages.get(uid)
+        page = self.pages.get(uid, "home")
+        current = (page, self.pending[uid].kind if uid in self.pending else None, rows)
+        updated = False
+        if old and self.last_view.get(uid) == current:
+            try:
+                result = await self.api.call(
+                    "editMessageText",
+                    chat_id=uid,
+                    message_id=old,
+                    text=text,
+                    parse_mode="HTML",
+                    link_preview_options={"is_disabled": True},
+                )
+                updated = bool(result)
+            except TelegramError as exc:
+                if exc.unchanged:
+                    updated = True
+                elif exc.code != 400:
+                    raise
+        if not updated:
+            # Delivery before deletion leaves a usable menu on transport failure.
+            msg = await self.api.send(uid, text, rows)
+            if not isinstance(msg, dict) or type(msg.get("message_id")) is not int:
+                raise TelegramError("Telegram не вернул ID меню.")
+            self.messages[uid] = msg["message_id"]
+            if old and old != msg["message_id"]:
+                await self.delete(uid, old)
+        self.last_view[uid] = current
+        self.generation[uid] = self.s.get("generation", 0)
+        self.s.save_session(uid, self.messages[uid], page, self.last_input.get(uid, 0))
+
+    def _resume(self, uid):
+        session = self.s.session(uid)
+        page = session["page"]
+        # Never resume a confirmation, uploaded file, object selection or candidate credential.
+        if page not in v.PARENT or page in ("select", "reserve", "ticket", "method", "warehouse"):
+            page = v.PARENT.get(page, "home")
+        self.move(uid, page)
+        self.messages[uid] = session["message"]
+        self.last_input[uid] = session["last_input"] or 0
+        self.generation[uid] = self.s.get("generation", 0)
+
+    async def handle(self, update):
+        m = update.get("message") or {}
+        uid = (m.get("from") or {}).get("id")
+        chat = m.get("chat") or {}
+        if (
+            type(uid) is not int
+            or uid not in self.admins
+            or chat.get("type") != "private"
+            or chat.get("id") != uid
+            or m["from"].get("is_bot")
+            or m.get("sender_chat")
+        ):
+            return
+        async with self.lock:
+            if uid not in self.pages:
+                self._resume(uid)
+            mid = m.get("message_id")
+            if mid is not None and (type(mid) is not int or mid <= self.last_input[uid]):
+                return
+            t = m.get("text") or ""
+            document = m.get("document")
+            if (not t and not document) or not isinstance(t, str):
+                return
+            if mid:
+                self.last_input[uid] = mid
+            prompt = self.pending.get(uid)
+            sensitive = prompt and prompt.kind in {"gold_key", "file"}
+            previous = self.last_view.get(uid)
+            control = t in {"/start", "/cancel", BACK, v.CANCEL} or (previous and t in buttons(previous[2]))
+            deleted = True
+            if (prompt or control) and not (document and prompt and prompt.kind == "file"):
+                deleted = await self.delete(uid, mid)
+            try:
+                if t == "/start":
+                    self.pending.pop(uid, None)
+                    self.return_to.pop(uid, None)
+                    self.move(uid, "home")
+                    await self.show(uid)
+                    return
+                if self.s.get("generation", 0) != self.generation[uid]:
+                    self.pending.pop(uid, None)
+                    self.move(uid, "home")
+                    await self.show(uid, "Аккаунт или настройки изменились. Откройте раздел заново.")
+                    return
+                if t in (BACK, v.CANCEL, "/cancel"):
+                    if self.pending.pop(uid, None) is None:
+                        page = self.pages[uid]
+                        parent = self.return_to.pop(uid, None) if page == "gold" else None
+                        self.move(uid, parent or v.PARENT.get(page, "home"))
+                    elif self.pages[uid] == "select":
+                        self.move(uid, "bindings")
+                    await self.show(uid)
+                    return
+                if prompt:
+                    await self.input(uid, prompt, t, document)
+                    return
+                _, rows = self.view(uid)
+                last = self.last_view.get(uid)
+                if t not in buttons(rows) or (last and t not in buttons(last[2])):
+                    await self.show(uid, "Используйте кнопки текущего меню.")
+                    return
+                await self.action(uid, t)
+            except (ValueError, sqlite3.Error, OSError, KeyError) as exc:
+                keep = uid in self.pending and self.pending[uid].kind not in {"confirm", "remove_word"}
+                if not keep:
+                    self.pending.pop(uid, None)
+                reason = (
+                    str(exc)
+                    if isinstance(exc, InputError)
+                    else "Проверьте ввод и текущее состояние данных. Действие не подтверждено."
+                )
+                await self.show(uid, "⚠️ " + reason)
+            finally:
+                if document and prompt and prompt.kind == "file":
+                    deleted = await self.delete(uid, mid)
+                if sensitive and mid and not deleted:
+                    await self.api.send(
+                        uid,
+                        "⚠️ Не удалось удалить сообщение. Удалите его вручную. Исчезновение копий не гарантируется.",
+                    )
+
+    async def action(self, uid, t):
+        s = self.s
+        page = self.pages[uid]
+        note = ""
+        if t in (v.UPDATE, v.CHECK):
+            self.move(uid, "update")
+            self.targets.pop(uid, None)
+            self.errors.pop(uid, None)
+            if s.demo:
+                self.errors[uid] = "Демо без сети. Служба не запускается."
+            else:
+                try:
+                    self.targets[uid] = await asyncio.to_thread(updater.latest_release)
+                except (OSError, ValueError, ReleaseError):
+                    self.errors[uid] = "Не удалось проверить актуальный main. Повторите позже."
+        elif t in (v.APPLY, v.RETRY) and page == "branding":
+            await self.brand(uid, t == v.RETRY)
+            return
+        elif t in v.PAGES:
+            if t == v.GOLD:
+                self.return_to[uid] = page
+            self.move(uid, v.PAGES[t])
+        elif t in (v.ON, v.OFF) and page in PLUGINS:
+            with s.tx():
+                if s.enabled(page) == (t == v.ON):
+                    note = "Настройка уже изменена."
+                elif t == v.ON and (reason := missing(s, page)):
+                    note = "⚠️ " + reason
+                else:
+                    s.toggle(page)
+                    if page == "payout" and t == v.ON:
+                        self.engine.check_threshold(
+                            "enable:" + str(time.time_ns()), s.get("payout_threshold")["currency"]
+                        )
+        elif t in NOTICES.values():
+            kind = next(key for key, label in NOTICES.items() if label == t)
+            with s.tx():
+                s.set_notice(uid, kind, not s.notice(uid, kind))
+        elif t in ("🔔 Включить всё", "🔕 Выключить всё"):
+            with s.tx():
+                for kind in NOTICES:
+                    s.set_notice(uid, kind, t == "🔔 Включить всё")
+        elif t == v.SLEEP_OFF:
+            self.engine.manual_sleep(False)
+        elif t in ("🟢 Включить расписание", "🔴 Выключить расписание"):
+            schedule = s.get("sleep_schedule")
+            self.engine.set_schedule({**schedule, "enabled": t.startswith("🟢")})
+        elif t in (v.PREVIOUS, v.NEXT):
+            self.index[uid] = max(0, self.index.get(uid, 0) + (1 if t == v.NEXT else -1))
+        elif page == "methods" and t in available_methods(s):
+            self.move(uid, "method", selected=t)
+        elif t == "⭐ Сделать основным" and self.selected[uid] in available_methods(s):
+            with s.tx():
+                method = self.selected[uid]
+                s.set("payout_method", method)
+                s.set("saved_methods", sorted({*s.get("saved_methods", []), method}))
+            self.move(uid, "methods")
+        elif await self.begin(uid, t):
+            return
+        elif page in ("warehouses", "select", "tickets", "reserves"):
+            item = next((x for x in v.page_items(s, page) if v.item_button(page, x) == t), None)
+            if not item:
+                raise ValueError("Устаревший выбор.")
+            if page == "select":
+                operation = self.selected[uid]
+                if operation["mode"] == "add":
+                    await self.prompt(
+                        uid, "new_lot", "Введите числовой ID своего лота.", data={"w": item["id"]}
+                    )
+                else:
+                    await self.confirm(
+                        uid,
+                        "bind",
+                        f"Перенести лот #{operation['lot']} на склад №{item['id']}? "
+                        "Старые резервы не изменятся.",
+                        w=item["id"],
+                        **operation,
+                    )
+                return
+            self.move(
+                uid,
+                {"warehouses": "warehouse", "tickets": "ticket", "reserves": "reserve"}[page],
+                selected=item.get("order_id", item.get("id")),
+            )
+        else:
+            note = "Эта кнопка устарела. Меню обновлено."
+        await self.show(uid, note)
+
+    async def brand(self, uid, retry):
+        live = self.s.get("funpay_live", {})
+        username = live.get("snapshot", {}).get("account")
+        if not adapter.active(live) or not username:
+            await self.show(uid)
+            return
+        if self.s.demo:
+            await self.show(uid, "Демо. Профиль Telegram не изменён.")
+            return
+        failed = self.retry_fields.get(uid) if retry else None
+        report = await branding.apply(self.api, self.s, username, failed)
+        self.retry_fields[uid] = [k for k, error in report.items() if error]
+        detail = "\n".join(
+            f"{branding.FIELDS[k]} — {error or 'установлено'}" for k, error in report.items()
+        )
+        if self.retry_fields[uid]:
+            await self.show(uid, "⚠️ Оформление применено не полностью.\n" + detail)
+        else:
+            self.move(uid, "settings")
+            await self.show(uid, "✅ Изменения подтверждены Telegram.\n" + detail)
+
+    def _ready(self, username):
+        directory = self.s.path.parent
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as out:
+            json.dump(
+                {
+                    "pid": os.getpid(),
+                    "version": __version__,
+                    "commit": updater.COMMIT,
+                    "username": username,
+                    "time": int(time.time()),
+                },
+                out,
+            )
+        os.replace(out.name, directory / "ready.json")
+
+    async def run(self, stop):
+        with self.s.tx():
+            live = self.s.get("funpay_live", {})
+            if live.get("connected"):
+                self.s.set(
+                    "funpay_live",
+                    {**live, "connected": False, "reason": "Проверяем подключение после запуска."},
+                )
+        info = await self.api.verify()
+        bot_id = self.s.get("last_telegram_bot")
+        if bot_id and bot_id != info["id"]:
+            raise InputError("Конфигурация относится к другому Telegram-боту.")
+        self.s.set("last_telegram_bot", info["id"])
+        # Probe without increasing the offset. No update is consumed before readiness/rollback.
+        probe = await self.api.call("getUpdates", timeout=1, limit=1, allowed_updates=["message"])
+        if not isinstance(probe, list):
+            raise TelegramError("Ответ polling не подтверждён.")
+        self._ready(info["username"])
+        LOG.info("Telegram подключён: @%s", info["username"])
+        while (self.s.path.parent / "maintenance.lock").exists() and not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=0.25)
+            except TimeoutError:
+                pass
+        if stop.is_set():
+            return
+        offset = self.s.get("telegram_offset")
+        watch = asyncio.create_task(adapter.monitor(self.s, self.api, self.admins, stop, self.key_changed))
+        try:
+            await self._poll(stop, offset, watch)
         finally:
             watch.cancel()
-            await asyncio.gather(watch,return_exceptions=True)
-    async def _poll(self,stop,offset):
+            await asyncio.gather(watch, return_exceptions=True)
+
+    def update_notice(self):
+        report = updater.result()
+        if not report or report.get("state") == "running" or not report.get("id"):
+            return
+        with self.s.tx():
+            if self.s.get("update_notice") == report["id"]:
+                return
+            self.s.queue("update:" + report["id"], "notice:updates", time.time(), "🔄 " + updater.status())
+            self.s.set("update_notice", report["id"])
+
+    async def notify(self, stop):
+        for uid in sorted(self.admins):
+            for job in self.engine.due(uid)[:5]:
+                if stop.is_set():
+                    return
+                kind = notice_kind(job["plugin"])
+                enabled = self.s.notice(uid, kind)
+                if enabled:
+                    try:
+                        await self.api.send(uid, job["message"])
+                    except TelegramError as exc:
+                        if exc.code == 403:
+                            self.engine.ack(uid, job["id"], sent=False)
+                            break
+                        raise
+                self.engine.ack(uid, job["id"], sent=enabled)
+
+    async def _poll(self, stop, offset, watch=None):
+        delay = 1
         while not stop.is_set():
+            if watch and watch.done():
+                raise RuntimeError("Остановился монитор аккаунта.")
             try:
+                for uid, prompt in list(self.pending.items()):
+                    if not prompt.valid(uid, self.s):
+                        await self.finish(uid, "Время ввода истекло или настройки изменились.", "home")
+                self.update_notice()
                 self.engine.tick()
-                for uid in self.admins:
-                    for job in self.engine.due(uid):
-                        notice='💸 Средства к выводу' if job['plugin']=='payout' else '🧩 События плагинов'
-                        if self.s.get('notice:'+notice,True):await self.api.send(uid,job['message'])
-                        self.engine.ack(uid,job['id'])
-                params={'timeout':15,'allowed_updates':['message']}
-                if offset is not None:params['offset']=offset
-                for u in await self.api.call('getUpdates',**params):
-                    await self.handle(u);offset=u['update_id']+1;self.s.set('telegram_offset',offset)
-            except TelegramError as e:
-                LOG.warning('%s',e)
-                if '409' in str(e):raise RuntimeError('Уже работает другой экземпляр бота') from None
-                await asyncio.sleep(5)
-            except (ValueError,sqlite3.Error):LOG.warning('Локальная ошибка обработки данных');await asyncio.sleep(5)
+                await self.notify(stop)
+                params = {"timeout": 15, "allowed_updates": ["message"], "limit": 25}
+                if offset is not None:
+                    params["offset"] = offset
+                updates = await self.api.call("getUpdates", **params)
+                if not isinstance(updates, list):
+                    raise TelegramError("Неверный ответ Telegram.")
+                for update in updates:
+                    if stop.is_set():
+                        return
+                    if type(update.get("update_id")) is not int:
+                        continue
+                    if offset is not None and update["update_id"] < offset:
+                        continue
+                    try:
+                        await self.handle(update)
+                    finally:
+                        offset = update["update_id"] + 1
+                        self.s.set("telegram_offset", offset)
+                delay = 1
+            except (TelegramError, ValueError, sqlite3.Error, OSError) as exc:
+                if isinstance(exc, TelegramError) and (exc.code in (401, 409) or "409" in str(exc)):
+                    raise InputError("Проверьте токен, webhook и второй экземпляр бота.") from None
+                LOG.warning("Временная ошибка обработки. Подробности скрыты.")
+                delay = max(min(60, delay * 2), getattr(exc, "retry_after", 0))
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=delay)
+                except TimeoutError:
+                    pass

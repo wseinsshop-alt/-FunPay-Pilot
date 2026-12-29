@@ -1,2 +1,5 @@
 """Independent FunPay Pilot panel."""
-VERSION = __version__ = '0.4.0'
+
+# fmt: off
+VERSION = __version__ = '0.5.0'
+# fmt: on

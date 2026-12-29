@@ -5,18 +5,22 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cryptography.fernet import Fernet
+
 from pilot.adapter import key_configured, save_key
-from pilot.bot import render, display_time
-from pilot.funpay import parse_account_details, order_counts, parse_orders, parse_rating
+from pilot.bot import display_time, render
+from pilot.funpay import order_counts, parse_account_details, parse_orders, parse_rating
 from pilot.store import Store
 
 
 class DashboardTests(unittest.TestCase):
     def test_explicit_zero(self):
-        data = {"status": "SUCCESS", "data": {"user_id": 42, "currency": "RUB",
-                "balances": {"RUB": {"amount": 0}}}}
-        self.assertEqual(parse_account_details(json.dumps(data), 42),
-                         {"balance": "0.00 RUB", "currency": "RUB"})
+        data = {
+            "status": "SUCCESS",
+            "data": {"user_id": 42, "currency": "RUB", "balances": {"RUB": {"amount": 0}}},
+        }
+        self.assertEqual(
+            parse_account_details(json.dumps(data), 42), {"balance": "0.00 RUB", "currency": "RUB"}
+        )
         self.assertEqual(parse_account_details(json.dumps(data), 43), {})
         del data["data"]["balances"]["RUB"]["amount"]
         self.assertNotIn("balance", parse_account_details(json.dumps(data), 42))
@@ -29,9 +33,16 @@ class DashboardTests(unittest.TestCase):
         <a class="tc-item"><div class="tc-order">#D</div><div class="tc-status">Unknown</div></a>
         """
         rows = parse_orders(html)
-        self.assertEqual(order_counts(rows + rows), {
-            "active": 1, "completed": 1, "cancelled": 1, "unknown": 1, "total": 4,
-        })
+        self.assertEqual(
+            order_counts(rows + rows),
+            {
+                "active": 1,
+                "completed": 1,
+                "cancelled": 1,
+                "unknown": 1,
+                "total": 4,
+            },
+        )
 
     def test_rating_and_time(self):
         self.assertEqual(parse_rating('<span class="rating-value">4,9</span>'), "4.9")

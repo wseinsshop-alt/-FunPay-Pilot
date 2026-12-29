@@ -1,14 +1,14 @@
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from cryptography.fernet import Fernet
-from pilot.store import Store
-from pilot.adapter import save_key, load_key
+
 from pilot import updater
+from pilot.adapter import load_key, save_key
+from pilot.store import Store
 
 
 class UpdateAndKeyTests(unittest.TestCase):

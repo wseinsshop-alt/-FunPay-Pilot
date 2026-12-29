@@ -1,20 +1,51 @@
 """Read-only account monitor, running inside the Telegram service."""
+
 import asyncio
+import hashlib
+import hmac
+import json
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from cryptography.fernet import InvalidToken
-from .funpay import FunPayClient, EventPlugins, PilotError, order_counts
-from .telegram import TelegramError
+
+from .catalog import NOTICES
+from .errors import InputError
+from .funpay import AccessDenied, EventPlugins, FunPayClient, PilotError, TemporaryError, order_counts
+
+
+def permitted():
+    return os.environ.get("PILOT_READ_ALLOWED") == "1"
+
+
+def chat_input_allowed():
+    return permitted() and os.environ.get("PILOT_KEY_CHAT") == "1"
+
+
+def active(live, now=None):
+    checked = live.get("checked_at")
+    return (
+        live.get("connected") is True
+        and type(checked) in (float, int)
+        and 0 <= (time.time() if now is None else now) - checked < 300
+    )
+
+
+def validate_key(key):
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+        raise InputError("Неверный формат ключа.")
 
 
 def save_key(store, key):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
-        raise ValueError("Неверный формат ключа.")
-    store.set("funpay_key_cipher", store.cipher.encrypt(key.encode()).decode("ascii"))
-    store.set("funpay_live", {"connected": False, "reason": "Проверка нового ключа."})
+    """Only for importing an already installed legacy key. All user input goes through replace_key."""
+    validate_key(key)
+    with store.tx():
+        if store.get("funpay_key_cipher") is not None:
+            raise InputError("Ключ уже настроен или был отключён.")
+        store.set("funpay_key_cipher", store.cipher.encrypt(key.encode()).decode("ascii"))
+        store.invalidate()
 
 
 def load_key(store):
@@ -34,82 +65,224 @@ def key_configured(store):
     return bool(os.environ.get("PILOT_GOLDEN_KEY")) if value is None else bool(value)
 
 
+def disconnect(store):
+    with store.tx():
+        store.set("funpay_key_cipher", "")
+        store.set("funpay_live", {"connected": False, "reason": "Ключ отключён."})
+        store.invalidate()
+
+
+def reader(key):
+    if not permitted():
+        raise PilotError("Разрешение на чтение не подтверждено.")
+    validate_key(key)
+    return FunPayClient(key, os.environ.get("PILOT_USER_AGENT", "FunPay-Pilot/1.0"))
+
+
+def profile_snapshot(profile, orders, details, now):
+    username = profile.get("username")
+    if (
+        type(profile.get("id")) is not int
+        or profile["id"] <= 0
+        or not isinstance(username, str)
+        or not username.strip()
+        or len(username) > 80
+        or not username.isprintable()
+    ):
+        raise PilotError("Профиль не подтверждён.")
+    snap = {
+        "account": username,
+        "scope": "page",
+        "observed_at": datetime.fromtimestamp(now, UTC).isoformat(),
+    }
+    # A missing badge or an unrecognised empty order page is not evidence of zero.
+    badge = profile.get("balance")
+    if type(badge) in (float, int):
+        badge = str(badge)
+    if isinstance(badge, str) and badge.strip():
+        snap["balance"] = badge.strip()[:80]
+        for symbol, code in (
+            ("₽", "RUB"),
+            ("€", "EUR"),
+            ("$", "USD"),
+            ("RUB", "RUB"),
+            ("EUR", "EUR"),
+            ("USD", "USD"),
+        ):
+            if symbol in badge:
+                snap["currency"] = code
+                break
+    if orders:
+        snap.update(order_counts(orders))
+    for k in ("balance", "currency", "available", "rating", "reviews"):
+        value = details.get(k)
+        if value is not None and not isinstance(value, bool) and str(value).strip():
+            if k == "currency" and snap.get("currency", value) != value and "balance" not in details:
+                continue
+            snap[k] = value
+    return snap
+
+
+def replace_key(store, key, expected_generation=None):
+    """Call the existing profile check before committing any credential or switching state."""
+    generation = store.get("generation", 0) if expected_generation is None else expected_generation
+    client = reader(key)
+    profile = client.profile()
+    now = time.time()
+    snap = profile_snapshot(profile, None, {}, now)
+    with store.tx():
+        if generation != store.get("generation", 0):
+            raise InputError("Настройки изменились. Начните заново.")
+        store.select_account(profile["id"], profile["username"])
+        store.set("funpay_key_cipher", store.cipher.encrypt(key.encode()).decode("ascii"))
+        store.set(
+            "funpay_live",
+            {
+                "connected": True,
+                "checked_at": now,
+                "snapshot": snap,
+                "reason": "Профиль проверен. Сведения обновляются.",
+            },
+        )
+    return snap
+
+
+def fetch(client, optional_blocked):
+    """Keep the original reader's requests. An optional field must not discard a valid profile."""
+    profile = client.profile()
+    orders = client.orders()
+    chats = client.chats()
+    details = {}
+    for name in ("details", "rating"):
+        if name in optional_blocked:
+            continue
+        try:
+            if name == "details":
+                details.update(client.details())
+            elif rating := client.rating():
+                details["rating"] = rating
+        except AccessDenied:
+            raise
+        except TemporaryError:
+            continue
+        except PilotError:
+            optional_blocked.add(name)
+    return profile, orders, chats, details
+
+
+def _events(store, plugins, orders, chats, old, snap, now):
+    for event in plugins.update(orders, chats):
+        kind = event["type"]
+        item = event.get("order") or event.get("chat")
+        if kind == "order_status":
+            counts = order_counts([item])
+            kind = "confirmed" if counts["completed"] else "cancelled" if counts["cancelled"] else "plugins"
+        # Save only a keyed fingerprint, never buyer names, chat contents or product data.
+        raw = json.dumps(
+            [kind, item["id"], item.get("status"), item.get("time"), item.get("message")]
+        ).encode()
+        digest = hmac.new(store.key, raw, hashlib.sha256).hexdigest()
+        label = NOTICES[kind] if kind != "plugins" else "Изменился статус заказа. Проверьте его на сайте."
+        store.queue("read:" + digest, "notice:" + kind, now, label)
+    for field in ("balance", "rating"):
+        if field in old and field in snap and old[field] != snap[field]:
+            store.queue(f"{field}:{now}", "notice:" + field, now, NOTICES[field])
+
+
+def observe(store, plugins, result, generation, now=None):
+    now = now if now is not None else time.time()
+    profile, orders, chats, details = result
+    snap = profile_snapshot(profile, orders, details, now)
+    with store.tx():
+        if generation != store.get("generation", 0):
+            return False
+        previous = store.get("account_id")
+        if previous is None:
+            store.select_account(profile["id"], profile["username"])
+        elif previous != profile["id"]:
+            raise PilotError("Изменился ID профиля. Подтвердите смену ключа.")
+        old = store.get("funpay_live", {}).get("snapshot", {})
+        store.set(
+            "funpay_live",
+            {
+                "connected": True,
+                "checked_at": now,
+                "snapshot": snap,
+                "reason": "Доступ для чтения подтверждён.",
+            },
+        )
+        _events(store, plugins, orders, chats, old, snap, now)
+        return True
+
+
+def paused(store, reason, kind=None):
+    with store.tx():
+        live = store.get("funpay_live", {})
+        if not live.get("connected") and live.get("reason") == reason:
+            return
+        store.set("funpay_live", {**live, "connected": False, "reason": reason})
+        if kind:
+            store.queue(
+                f"{kind}:{store.get('generation', 0)}:{int(time.time())}",
+                "notice:" + kind,
+                time.time(),
+                NOTICES[kind] + "\n" + reason,
+            )
+
+
 async def monitor(store, api, admins, stop, changed):
+    """One reader. A generation check discards stale work after local or Telegram changes."""
+    generation = None
     client = None
     plugins = EventPlugins()
     optional_blocked = set()
+    failures = 0
+    blocked = False
     while not stop.is_set():
         changed.clear()
-        try:
-            if client is None:
-                key = load_key(store)
-                if not key:
-                    store.set("funpay_live", {"connected": False, "reason": "Ключ не настроен."})
-                    await changed.wait()
-                    continue
-                client = FunPayClient(key, os.environ.get("PILOT_USER_AGENT", "FunPay-Pilot/1.0"))
-                optional_blocked.clear()
-                del key
-            def fetch():
-                profile = client.profile()
-                orders = client.orders()
-                chats = client.chats()
-                details = {}
-                if "details" not in optional_blocked:
-                    try:
-                        details = client.details()
-                    except PilotError:
-                        optional_blocked.add("details")
-                if "rating" not in optional_blocked:
-                    try:
-                        rating = client.rating()
-                        if rating:
-                            details["rating"] = rating
-                    except PilotError:
-                        optional_blocked.add("rating")
-                return profile, orders, chats, details
-            profile, orders, chats, details = await asyncio.to_thread(fetch)
-            if changed.is_set():
-                client = None
-                plugins = EventPlugins()
-                continue
-            now = time.time()
-            snap = {
-                "account": profile["username"],
-                "balance": profile["balance"] or "не отображается",
-                **order_counts(orders),
-                **details,
-                "observed_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
-            }
-            store.set("funpay_live", {
-                "connected": True, "checked_at": now, "snapshot": snap,
-                "reason": "Профиль, список заказов и чатов доступны для чтения.",
-            })
-            for event in plugins.update(orders, chats):
-                label = {
-                    "new_order": "📦 Новый заказ",
-                    "order_status": "🧩 События плагинов",
-                    "unread_chat": "💬 Новое сообщение",
-                }[event["type"]]
-                if not store.get("notice:"+label, True) or store.get("sleep", False):
-                    continue
-                message = label if event["type"] != "order_status" else "Изменился статус заказа. Проверьте его на сайте."
-                for uid in admins:
-                    try:
-                        await api.send(uid, message)
-                    except TelegramError:
-                        pass
-        except PilotError:
+        current = store.get("generation", 0)
+        if current != generation:
+            generation = current
             client = None
             plugins = EventPlugins()
-            if changed.is_set():
-                continue
-            store.set("funpay_live", {"connected": False, "reason": "Доступ не подтверждён. Проверьте ключ и разрешение на доступ."})
-            await changed.wait()
-            continue
+            optional_blocked.clear()
+            failures = 0
+            blocked = False
+        delay = 120
         try:
-            await asyncio.wait_for(changed.wait(), timeout=120)
+            if not key_configured(store):
+                paused(store, "Ключ не настроен.")
+                blocked = True
+            elif not permitted():
+                paused(store, "Разрешение на чтение не подтверждено. Работает локальный режим.")
+                blocked = True
+            if not blocked:
+                if client is None:
+                    client = reader(load_key(store))
+                result = await asyncio.to_thread(fetch, client, optional_blocked)
+                if changed.is_set() or stop.is_set() or not observe(store, plugins, result, generation):
+                    continue
+                generation = store.get("generation", 0)
+                failures = 0
+        except TemporaryError:
+            if generation != store.get("generation", 0):
+                continue
+            failures += 1
+            paused(store, "Связь временно недоступна. Показывается последний снимок.", "system")
+            delay = min(1800, 120 * 2 ** min(failures, 4))
+        except (PilotError, ValueError):
+            if generation != store.get("generation", 0):
+                continue
+            paused(store, "Доступ не подтверждён. Проверьте разрешение и ключ.", "key")
+            blocked = True
             client = None
-            plugins = EventPlugins()
-        except asyncio.TimeoutError:
-            pass
+        # The local CLI is a different process. Check only the local generation while waiting.
+        deadline = time.monotonic() + delay
+        while not stop.is_set() and not changed.is_set() and generation == store.get("generation", 0):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=min(10, left))
+            except TimeoutError:
+                pass

@@ -1,4 +1,5 @@
 """Independent, opt-in FunPay account reader and event plugins."""
+
 from __future__ import annotations
 
 import argparse
@@ -7,17 +8,20 @@ import http.cookiejar
 import json
 import os
 import re
-from decimal import Decimal, InvalidOperation
 import secrets
 import sys
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import (
-    HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener, urlopen,
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
 )
 
 BASE = "https://funpay.com"
@@ -28,6 +32,14 @@ class PilotError(Exception):
     pass
 
 
+class TemporaryError(PilotError):
+    """Network disruption, distinct from an access denial or an invalid session."""
+
+
+class AccessDenied(PilotError):
+    """Stop the current read cycle. Do not retry refused or limited requests."""
+
+
 @dataclass
 class Element:
     tag: str
@@ -35,9 +47,7 @@ class Element:
     children: list = field(default_factory=list)
 
     def text(self):
-        return " ".join(" ".join(
-            c.text() if isinstance(c, Element) else c for c in self.children
-        ).split())
+        return " ".join(" ".join(c.text() if isinstance(c, Element) else c for c in self.children).split())
 
     def has(self, name):
         return name in self.attrs.get("class", "").split()
@@ -99,7 +109,8 @@ def parse_account(html):
     if not username or user_id <= 0:
         raise PilotError("Сеанс не подтверждён: проверьте доступ к своему аккаунту.")
     return {
-        "id": user_id, "username": username,
+        "id": user_id,
+        "username": username,
         "balance": value(root, "badge-balance"),
         "sales": value(root, "badge-trade"),
     }, str(data.get("csrf-token") or "")
@@ -125,8 +136,10 @@ def parse_account_details(payload, expected_id):
         raw = data["balances"][code]["amount"]
         if raw is not None and not isinstance(raw, bool):
             amount = Decimal(str(raw))
-            if amount.is_finite() and amount >= 0:
-                result["balance"] = f"{amount:.2f} {code}"
+            if amount.is_finite() and 0 <= amount <= Decimal("1e15") and amount.as_tuple().exponent >= -8:
+                # Never turn a small, explicitly non-zero value into a confirmed zero.
+                digits = max(2, -amount.as_tuple().exponent)
+                result["balance"] = f"{amount:.{digits}f} {code}"
     except (KeyError, TypeError, InvalidOperation, ValueError):
         pass
     return result
@@ -153,9 +166,28 @@ def order_counts(orders):
         status = order.get("status", "").casefold().strip()
         if status in {"оплачен", "оплачено", "paid", "активен", "active", "оплачений"}:
             group = "active"
-        elif status in {"закрыт", "закрыто", "closed", "completed", "завершён", "завершен", "выполнен", "закритий"}:
+        elif status in {
+            "закрыт",
+            "закрыто",
+            "closed",
+            "completed",
+            "завершён",
+            "завершен",
+            "выполнен",
+            "закритий",
+        }:
             group = "completed"
-        elif status in {"возврат", "возврат средств", "refunded", "cancelled", "canceled", "отменён", "отменен", "отменено", "повернення"}:
+        elif status in {
+            "возврат",
+            "возврат средств",
+            "refunded",
+            "cancelled",
+            "canceled",
+            "отменён",
+            "отменен",
+            "отменено",
+            "повернення",
+        }:
             group = "cancelled"
         else:
             group = "unknown"
@@ -178,11 +210,15 @@ def parse_orders(html):
             status = "refunded"
         elif row.has("info"):
             status = "paid"
-        result.append({
-            "id": order_id, "title": title.text() if title else value(row, "order-desc"),
-            "buyer": value(row, "media-user-name"), "status": status,
-            "price": value(row, "tc-price"),
-        })
+        result.append(
+            {
+                "id": order_id,
+                "title": title.text() if title else value(row, "order-desc"),
+                "buyer": value(row, "media-user-name"),
+                "status": status,
+                "price": value(row, "tc-price"),
+            }
+        )
     return result
 
 
@@ -192,11 +228,15 @@ def parse_chats(html):
     for row in root.find(cls="contact-item"):
         node = row.attrs.get("data-id", "")
         if node:
-            result.append({
-                "id": node, "user": value(row, "media-user-name"),
-                "message": value(row, "contact-item-message"),
-                "time": value(row, "contact-item-time"), "unread": row.has("unread"),
-            })
+            result.append(
+                {
+                    "id": node,
+                    "user": value(row, "media-user-name"),
+                    "message": value(row, "contact-item-message"),
+                    "time": value(row, "contact-item-time"),
+                    "unread": row.has("unread"),
+                }
+            )
     return result
 
 
@@ -210,34 +250,60 @@ class FunPayClient:
         if not key or any(c.isspace() or c in ";,\r\n" for c in key):
             raise PilotError("Некорректный формат ключа.")
         jar = http.cookiejar.CookieJar()
-        jar.set_cookie(http.cookiejar.Cookie(
-            0, "golden_key", key, None, False, "funpay.com", False, False,
-            "/", True, True, None, True, None, None, {}, False,
-        ))
+        jar.set_cookie(
+            http.cookiejar.Cookie(
+                0,
+                "golden_key",
+                key,
+                None,
+                False,
+                "funpay.com",
+                False,
+                False,
+                "/",
+                True,
+                True,
+                None,
+                True,
+                None,
+                None,
+                {},
+                False,
+            )
+        )
         self.opener = build_opener(NoRedirect(), HTTPCookieProcessor(jar))
         self.agent = user_agent
         self.account = None
         self.csrf = ""
 
     def _request(self, path, form=None):
-        if path not in ("/", "/orders/trade", "/runner/", "/api/account/get") and not re.fullmatch(r"/users/\d+/", path):
+        if path not in ("/", "/orders/trade", "/runner/", "/api/account/get") and not re.fullmatch(
+            r"/users/\d+/", path
+        ):
             raise PilotError("Неизвестный маршрут.")
         headers = {"User-Agent": self.agent, "Accept": "text/html,application/json"}
         data = None
         if form is not None:
             data = urlencode(form).encode()
-            headers.update({
-                "Content-Type": "application/x-www-form-urlencoded",
-                "X-Requested-With": "XMLHttpRequest", "Origin": BASE,
-                "Referer": BASE + "/chat/",
-            })
+            headers.update(
+                {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Origin": BASE,
+                    "Referer": BASE + "/chat/",
+                }
+            )
         try:
             with self.opener.open(Request(BASE + path, data=data, headers=headers), timeout=20) as r:
                 body = r.read(8 * 1024 * 1024 + 1)
         except HTTPError as exc:
+            if exc.code in (401, 403, 429):
+                raise AccessDenied("Чтение отклонено или ограничено.") from None
+            if 500 <= exc.code < 600:
+                raise TemporaryError("Сервис временно недоступен.") from None
             raise PilotError(f"FunPay: HTTP {exc.code}; запрос остановлен.") from None
         except (URLError, TimeoutError, OSError):
-            raise PilotError("Ошибка сети FunPay.") from None
+            raise TemporaryError("Ошибка сети FunPay.") from None
         if len(body) > 8 * 1024 * 1024:
             raise PilotError("Ответ слишком большой.")
         return body.decode("utf-8", errors="replace")
@@ -273,14 +339,22 @@ class FunPayClient:
         if not self.csrf:
             raise PilotError("Отсутствует CSRF для чтения списка чатов.")
         subscription = {
-            "type": "chat_bookmarks", "id": str(self.account["id"]),
-            "tag": secrets.token_hex(8), "data": False,
+            "type": "chat_bookmarks",
+            "id": str(self.account["id"]),
+            "tag": secrets.token_hex(8),
+            "data": False,
         }
         try:
-            reply = json.loads(self._request("/runner/", {
-                "objects": json.dumps([subscription]), "request": "false",
-                "csrf_token": self.csrf,
-            }))
+            reply = json.loads(
+                self._request(
+                    "/runner/",
+                    {
+                        "objects": json.dumps([subscription]),
+                        "request": "false",
+                        "csrf_token": self.csrf,
+                    },
+                )
+            )
             html = reply["objects"][0]["data"]["html"]
             if not isinstance(html, str):
                 raise TypeError
@@ -335,13 +409,16 @@ def telegram_notice(event):
     chat_id = os.environ.get("PILOT_TELEGRAM_CHAT_ID", "")
     if not token or not chat_id:
         return
-    if not token.split(":", 1)[0].isdigit() or any(
-        c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-:" for c in token
-    ) or not chat_id.lstrip("-").isdigit():
+    if (
+        not token.split(":", 1)[0].isdigit()
+        or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-:" for c in token)
+        or not chat_id.lstrip("-").isdigit()
+    ):
         raise PilotError("Некорректные настройки уведомлений Telegram.")
     # Keep buyer messages, credentials, balance and delivery content out of Telegram.
     label = {
-        "new_order": "Новый заказ", "order_status": "Изменился статус заказа",
+        "new_order": "Новый заказ",
+        "order_status": "Изменился статус заказа",
         "unread_chat": "Новое непрочитанное сообщение",
     }.get(event["type"], "Событие")
     request = Request(
@@ -364,13 +441,14 @@ def main():
     parser.add_argument("--config", type=Path)
     parser.add_argument("--telegram", action="store_true")
     args = parser.parse_args()
+    if os.environ.get("PILOT_READ_ALLOWED") != "1":
+        parser.error("Разрешение на программное чтение аккаунта не подтверждено.")
     if args.interval < 60:
         parser.error("Минимальный интервал — 60 секунд.")
     try:
         config = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
         if not isinstance(config, dict) or any(
-            not isinstance(config.get(name, {}), dict)
-            for name in ("reply_templates", "delivery_templates")
+            not isinstance(config.get(name, {}), dict) for name in ("reply_templates", "delivery_templates")
         ):
             raise PilotError("Ожидается JSON-объект с настройками шаблонов.")
         key = os.environ.get("PILOT_GOLDEN_KEY") or getpass.getpass("Golden key (ввод скрыт): ")
@@ -397,7 +475,9 @@ def main():
     except KeyboardInterrupt:
         return 0
     except (PilotError, OSError, ValueError, EOFError) as exc:
-        print(str(exc) if isinstance(exc, PilotError) else "Ошибка конфигурации или ввода.", file=sys.stderr)
+        print(
+            str(exc) if isinstance(exc, PilotError) else "Ошибка конфигурации или ввода.", file=sys.stderr
+        )
         return 1
 
 

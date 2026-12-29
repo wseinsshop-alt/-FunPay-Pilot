@@ -1,78 +1,322 @@
-import json,time
-from datetime import datetime
-from zoneinfo import ZoneInfo
+import json
+import time
+from datetime import datetime, timedelta
 
-MSK=ZoneInfo('Europe/Moscow')
+from .catalog import PLUGINS
+from .store import MSK
+from .validation import date_value, format_minor
+
 
 def review_group(stars):
-    if type(stars) is not int or not 1<=stars<=5: raise ValueError('Оценка 1–5')
-    return 'positive' if stars>=4 else 'neutral' if stars==3 else 'negative'
+    if type(stars) is not int or not 1 <= stars <= 5:
+        raise ValueError("Оценка 1–5")
+    return "positive" if stars >= 4 else "neutral" if stars == 3 else "negative"
 
-def in_window(now,start,end,days):
-    t=now.strftime('%H:%M'); day=now.weekday()
-    if start==end: return False
-    if start<end: return day in days and start<=t<end
-    return (day in days and t>=start) or ((day-1)%7 in days and t<end)
+
+def in_window(now, start, end, days):
+    t = now.strftime("%H:%M")
+    day = now.weekday()
+    if start == end:
+        return False
+    if start < end:
+        return day in days and start <= t < end
+    return (day in days and t >= start) or ((day - 1) % 7 in days and t < end)
+
+
+def next_end(local, schedule):
+    """Manual override lasts until the next end of an actual selected interval."""
+    hour, minute = map(int, schedule["end"].split(":"))
+    overnight = schedule["start"] > schedule["end"]
+    for delta in range(-1, 8):
+        start = local + timedelta(days=delta)
+        if start.weekday() in schedule["days"]:
+            finish = (start + timedelta(days=int(overnight))).replace(
+                hour=hour, minute=minute, second=0, microsecond=0
+            )
+            if finish > local:
+                return int(finish.timestamp())
+    raise ValueError("Нет дней расписания.")
+
+
+def notice_kind(plugin):
+    if plugin.startswith("notice:"):
+        return plugin[7:]
+    return "available" if plugin == "payout" else "plugins"
+
 
 class Engine:
-    """Persistent local reminders; only administrator-verified, manually entered events.
-    No marketplace requests, no automated delivery, no automated financial operation.
-    """
-    def __init__(self,store): self.s=store
-    def tick(self,now=None):
-        now=int(time.time() if now is None else now); local=datetime.fromtimestamp(now,MSK)
+    """Single local scheduler. No marketplace requests or financial operations."""
+
+    def __init__(self, store):
+        self.s = store
+
+    def _sleep(self, active, now):
+        if self.s.get("sleep", False) == active:
+            return
+        self.s.set("sleep", active)
+        seq = self.s.get("sleep_seq", 0) + 1
+        self.s.set("sleep_seq", seq)
+        text = "🌙 Локальные напоминания приостановлены." if active else "☀️ Спящий режим завершён."
+        self.s.queue(f"sleep:{seq}", "sleep", now, text + " Лоты на сайте не изменены.")
+
+    def manual_sleep(self, active, now=None):
+        now = int(time.time() if now is None else now)
+        with self.s.tx():
+            schedule = self.s.get("sleep_schedule")
+            until = (
+                next_end(datetime.fromtimestamp(now, MSK), schedule)
+                if schedule and schedule.get("enabled", True)
+                else None
+            )
+            self.s.set("sleep_override", until)
+            self._sleep(active, now)
+
+    def set_schedule(self, schedule, now=None):
+        now = int(time.time() if now is None else now)
+        with self.s.tx():
+            self.s.set("sleep_schedule", schedule)
+            self.s.set("sleep_override", None)
+            self._schedule(now)
+
+    def _schedule(self, now):
+        schedule = self.s.get("sleep_schedule")
+        if not schedule or (self.s.get("sleep_override") or 0) > now:
+            return
+        if not schedule.get("enabled", True):
+            if self.s.get("sleep_scheduled"):
+                self._sleep(False, now)
+                self.s.set("sleep_scheduled", False)
+            return
+        active = in_window(
+            datetime.fromtimestamp(now, MSK), schedule["start"], schedule["end"], schedule["days"]
+        )
+        if self.s.get("sleep_scheduled") != active:
+            self.s.set("sleep_scheduled", active)
+        self._sleep(active, now)
+
+    def _slot(self, c, p):
+        section = p["section"]
+        slots = self.s.get("raise_sections", {})
+        if len(slots) >= 250 and section not in slots:
+            raise ValueError("Слишком много разделов.")
+        active = p.get("active", True) and p.get("supported", True)
+        due = int(date_value(p["available_at"]).timestamp()) if active else None
+        slot = {"active": active, "due": due, "lot": p.get("lot")}
+        previous = slots.get(section)
+        if previous == slot:
+            return
+        if previous:
+            c.execute(
+                "UPDATE tasks SET state='cancelled' WHERE state='pending' AND id=?",
+                (f"raise:{section}:{previous['due']}",),
+            )
+        slots[section] = slot
+        self.s.set("raise_sections", slots)
+
+    def _raise(self, c, now):
+        if not self.s.enabled("raise") or self.s.get("sleep", False):
+            return
+        slots = self.s.get("raise_sections", {})
+        for name, slot in slots.items():
+            if not slot["active"] or slot["due"] > now:
+                continue
+            item = f"raise:{name}:{slot['due']}"
+            if (
+                slot.get("lot")
+                and not c.execute(
+                    """SELECT 1 FROM bindings b JOIN stock s
+                    ON s.warehouse=b.warehouse WHERE b.lot=? AND s.state='available'""",
+                    (slot["lot"],),
+                ).fetchone()
+            ):
+                c.execute("UPDATE tasks SET state='paused' WHERE id=? AND state='pending'", (item,))
+                continue
+            c.execute(
+                "UPDATE tasks SET state='pending' WHERE id=? AND state IN ('paused','cancelled')", (item,)
+            )
+            self.s.queue(
+                item,
+                "raise",
+                now,
+                f"🚀 Раздел {name}. Проверьте доступность поднятия вручную. Бот лоты не менял.",
+            )
+        # Honor a pre-0.5 manual timer only when no per-section dates have been given.
+        interval = self.s.get("raise_interval")
+        if not slots and interval:
+            due = self.s.get("raise_due")
+            if not due:
+                self.s.set("raise_due", now + interval * 60)
+            elif now >= due:
+                self.s.queue(
+                    f"raise:{due}",
+                    "raise",
+                    now,
+                    "🚀 Сработал локальный таймер. Проверьте доступность поднятия вручную.",
+                )
+                self.s.set("raise_due", now + interval * 60)
+
+    def _review(self, c, eid, p, now):
+        review = p.get("review_id", eid)
+        item = "review:" + review
+        if p.get("answered"):
+            c.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (item,))
+            self.s.set("answered:" + review, True)
+            return
+        if not self.s.enabled("review") or self.s.get("answered:" + review):
+            return
+        text = self.s.get("review:" + review_group(p["stars"]))
+        if text and self.s.queue(
+            item, "review", now, "⭐ Черновик ответа на отзыв (не опубликован)\n" + text
+        ):
+            c.execute("INSERT OR IGNORE INTO stats VALUES(?,?,?)", ("review", item, now))
+
+    def _delivered(self, c, order, created):
+        if self.s.order_blocked(order):
+            return
+        for plugin in ("reminder", "support"):
+            minutes = self.s.get(plugin + "_interval")
+            if not self.s.enabled(plugin) or not minutes:
+                continue
+            if plugin == "support":
+                if c.execute("SELECT 1 FROM tickets WHERE order_id=?", (order,)).fetchone():
+                    continue
+                message = (
+                    f"🎫 Черновик для поддержки · заказ #{order}\n"
+                    f"Здравствуйте! По заказу #{order} я отметил доставку. "
+                    "Прошу проверить текущий статус заказа.\nНе отправлено. Сверьте сведения вручную."
+                )
+            else:
+                template = self.s.get("reminder_template")
+                if not template:
+                    continue
+                message = f"⏳ Черновик напоминания · заказ #{order}\nПроверьте статус перед ручной отправкой.\n{template}"
+            self.s.queue(plugin + ":" + order, plugin, created + minutes * 60, message)
+
+    def _balance(self, eid, p, now):
+        amount = p["amount_minor"]
+        currency = p["currency"]
+        self.s.set("available:" + currency, {"minor": amount, "at": now})
+        self.check_threshold(eid, currency, now)
+
+    def check_threshold(self, eid, currency, now=None):
+        now = int(time.time() if now is None else now)
+        with self.s.tx():
+            threshold = self.s.get("payout_threshold")
+            if not threshold or currency != threshold["currency"] or not self.s.enabled("payout"):
+                return
+            data = self.s.get("available:" + currency)
+            if not data:
+                return
+            amount = data["minor"]
+            above = amount >= threshold["minor"]
+            flag = "payout_above:" + currency
+            if above and not self.s.get(flag, False):
+                method = self.s.get("payout_method") if self.s.demo else None
+                text = (
+                    "💸 Средства доступны к выводу · локальные сведения\n"
+                    f"Доступно {format_minor(amount, currency)} · порог {format_minor(threshold['minor'], currency)}\n"
+                    + (f"Демо · {method}\n" if method else "")
+                    + "Перевод не выполнен. Данные требуют проверки в официальном кабинете."
+                )
+                self.s.queue("payout:" + eid, "payout", now, text)
+            self.s.set(flag, above)
+
+    def _event(self, c, r, now):
+        p = json.loads(r["payload"])
+        eid, kind = r["id"], r["kind"]
+        order = p.get("order_id")
+        if kind == "review":
+            self._review(c, eid, p, now)
+        elif kind == "raise_slot":
+            self._slot(c, p)
+        elif kind == "paid_order" and self.s.enabled("delivery") and not self.s.order_blocked(order):
+            if not c.execute("SELECT 1 FROM reservations WHERE order_id=?", (order,)).fetchone():
+                self.s.queue(
+                    "delivery:" + order,
+                    "delivery",
+                    now,
+                    f"📦 Заказ #{order}. Сверьте оплату, лот и количество перед ручным резервом.",
+                )
+        elif kind == "delivered":
+            self._delivered(c, order, r["created"])
+        elif kind in ("confirmed", "cancelled", "disputed"):
+            labels = {
+                "confirmed": "Завершение заказа",
+                "cancelled": "Отмена заказа",
+                "disputed": "Открытие спора",
+            }
+            self.s.queue(
+                f"order:{kind}:{order}",
+                "notice:" + kind,
+                now,
+                f"{labels[kind]} #{order} · локальная отметка.",
+            )
+        elif kind == "balance":
+            self._balance(eid, p, now)
+
+    def _drafts(self, c, now):
+        if not self.s.enabled("support") or self.s.get("sleep", False):
+            return
+        rows = c.execute(
+            """SELECT t.id FROM tasks t LEFT JOIN tickets k ON k.order_id=substr(t.id,9)
+                         WHERE t.plugin='support' AND t.state='pending' AND t.due<=? AND k.order_id IS NULL
+                         ORDER BY t.due LIMIT 100""",
+            (now,),
+        ).fetchall()
+        for row in rows:
+            order = row[0].removeprefix("support:")
+            if self.s.order_blocked(order):
+                c.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (row[0],))
+                continue
+            c.execute("INSERT INTO tickets VALUES(?,NULL,'draft',?,?)", (order, now, now))
+            c.execute("INSERT OR IGNORE INTO stats VALUES(?,?,?)", ("support", row[0], now))
+
+    def tick(self, now=None):
+        now = int(time.time() if now is None else now)
         with self.s.tx() as c:
-            def get(k,d=None):
-                r=c.execute('SELECT v FROM settings WHERE k=?',(k,)).fetchone();return json.loads(r[0]) if r else d
-            def put(k,v): c.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v',(k,json.dumps(v,ensure_ascii=False)))
-            def task(id,p,due,msg): c.execute('INSERT OR IGNORE INTO tasks(id,plugin,due,message) VALUES(?,?,?,?)',(id,p,due,msg[:3000]))
-            schedule=get('sleep_schedule')
-            if schedule:
-                active=in_window(local,schedule['start'],schedule['end'],schedule['days'])
-                prev=get('sleep',False)
-                if active!=prev:
-                    put('sleep',active);task(f'sleep:{now}:{int(active)}','sleep',now,'Спящий режим: '+('начало' if active else 'окончание')+'. Измените лоты вручную; сайт не изменён.')
-            # Explicit manually configured reminder, not a purported platform cooldown.
-            interval=get('raise_interval')
-            if get('enabled:raise',False) and not get('sleep',False) and interval:
-                due=get('raise_due',now+interval*60);put('raise_due',due)
-                if now>=due:
-                    task(f'raise:{due}','raise',now,'Проверьте доступность поднятия лотов на официальной странице FunPay.');put('raise_due',now+interval*60)
-            for r in c.execute('SELECT * FROM events WHERE processed=0 ORDER BY created LIMIT 200').fetchall():
-                p=json.loads(r['payload']); eid=r['id']; kind=r['kind']
-                if kind=='review' and get('enabled:review',False) and not p.get('answered'):
-                    try: group=review_group(p.get('stars'))
-                    except ValueError: group=None
-                    text=get('review:'+group) if group else None
-                    if text: task('review:'+eid,'review',now,'Черновик ответа на отзыв (не опубликован):\n'+text)
-                if kind=='paid_order' and get('enabled:delivery',False):
-                    task('delivery:'+eid,'delivery',now,'Вручную проверьте оплаченный заказ '+str(p.get('order_id',''))+' и зарезервируйте товар. Автовыдача на сайте недоступна.')
-                if kind=='delivered':
-                    order=str(p.get('order_id',''))
-                    for plugin in ('reminder','support'):
-                        minutes=get(plugin+'_interval')
-                        if order and get('enabled:'+plugin,False) and minutes:
-                            message=('Проверьте статус заказа перед ручным напоминанием. ' if plugin=='reminder' else 'Проверьте статус и правила поддержки перед обращением. ')+order
-                            if plugin=='reminder': message+='\n'+get('reminder_template','')
-                            task(plugin+':'+order,plugin,r['created']+minutes*60,message)
-                if kind in ('confirmed','cancelled','disputed'):
-                    order=str(p.get('order_id',''))
-                    for plugin in ('reminder','support'):
-                        c.execute("UPDATE tasks SET state='cancelled' WHERE id=? AND state='pending'",(plugin+':'+order,))
-                # No financial account polling or execution. Only local threshold check on a manually verified snapshot.
-                if kind=='balance' and get('enabled:payout',False):
-                    threshold=get('payout_threshold');amount=p.get('amount_minor');currency=p.get('currency')
-                    if threshold and type(amount) is int and amount>=0 and currency==threshold['currency']:
-                        above=amount>=threshold['minor']; flag='payout_above:'+currency
-                        if above and not get(flag,False): task('payout:'+eid,'payout',now,'Локально внесённая сумма достигла порога. Проверьте актуальные сведения на официальной странице. Перевод не выполнялся.')
-                        put(flag,above)
-                c.execute('UPDATE events SET processed=1 WHERE id=?',(eid,))
-    def due(self,admin,now=None):
-        now=int(time.time() if now is None else now)
+            self._schedule(now)
+            rows = c.execute(
+                "SELECT * FROM events WHERE processed=0 ORDER BY created,rowid LIMIT 200"
+            ).fetchall()
+            for row in rows:
+                try:
+                    self._event(c, row, now)
+                except (KeyError, ValueError, TypeError):
+                    self.s.queue(
+                        "invalid:" + row["id"],
+                        "notice:system",
+                        now,
+                        "⚠️ Локальное событие пропущено из-за неверного формата.",
+                    )
+                c.execute("UPDATE events SET processed=1 WHERE id=?", (row["id"],))
+            self._raise(c, now)
+            self._drafts(c, now)
+
+    def due(self, admin, now=None):
+        now = int(time.time() if now is None else now)
         with self.s.tx() as c:
-            rows=c.execute("SELECT t.* FROM tasks t LEFT JOIN notices n ON n.task=t.id AND n.admin=? WHERE n.task IS NULL AND t.state='pending' AND t.due<=? ORDER BY t.due LIMIT 100",(admin,now)).fetchall()
-            def setting(k,d=False):
-                r=c.execute('SELECT v FROM settings WHERE k=?',(k,)).fetchone();return json.loads(r[0]) if r else d
-            return [dict(r) for r in rows if r['plugin']=='sleep' or (not setting('sleep') and setting('enabled:'+r['plugin']))][:20]
-    def ack(self,admin,task):
-        with self.s.tx() as c: c.execute('INSERT OR IGNORE INTO notices VALUES(?,?)',(task,admin))
+            paused = self.s.get("sleep", False)
+            active = [
+                p for p in PLUGINS if self.s.enabled(p) and (not paused or p in ("delivery", "payout"))
+            ]
+            active.append("sleep")
+            params = ",".join("?" for _ in active)
+            rows = c.execute(
+                f"""SELECT t.* FROM tasks t LEFT JOIN notices n ON n.task=t.id AND n.admin=?
+                WHERE n.task IS NULL AND t.state='pending' AND t.due<=?
+                AND (t.plugin IN ({params}) OR t.plugin LIKE 'notice:%')
+                ORDER BY t.due,t.rowid LIMIT 20""",
+                (admin, now, *active),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def ack(self, admin, task, *, sent=True, now=None):
+        now = int(time.time() if now is None else now)
+        with self.s.tx() as c:
+            if c.execute("INSERT OR IGNORE INTO notices VALUES(?,?)", (task, admin)).rowcount and sent:
+                c.execute(
+                    """INSERT OR IGNORE INTO stats SELECT plugin,id,? FROM tasks
+                           WHERE id=? AND plugin IN ('raise','reminder','payout')""",
+                    (now, task),
+                )
+                c.execute("INSERT OR IGNORE INTO stats VALUES('notices',?,?)", (f"{admin}:{task}", now))

@@ -1,7 +1,12 @@
 import unittest
 
 from pilot.funpay import (
-    EventPlugins, FunPayClient, PilotError, parse_account, parse_chats, parse_orders,
+    EventPlugins,
+    FunPayClient,
+    PilotError,
+    parse_account,
+    parse_chats,
+    parse_orders,
 )
 
 
@@ -24,10 +29,16 @@ class ParsersTest(unittest.TestCase):
         <div class="order-desc"><div>Test item</div></div>
         <div class="media-user-name">Buyer</div><div class="tc-status">Paid</div>
         <div class="tc-price">20<span>₽</span></div></a>"""
-        self.assertEqual(parse_orders(html)[0], {
-            "id": "ABC", "title": "Test item", "buyer": "Buyer",
-            "status": "Paid", "price": "20 ₽",
-        })
+        self.assertEqual(
+            parse_orders(html)[0],
+            {
+                "id": "ABC",
+                "title": "Test item",
+                "buyer": "Buyer",
+                "status": "Paid",
+                "price": "20 ₽",
+            },
+        )
 
     def test_chats(self):
         html = """<a data-id="10" class="contact-item unread">
