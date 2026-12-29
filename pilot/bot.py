@@ -60,8 +60,16 @@ class Bot:
                     snap=await asyncio.to_thread(connection.fetch,key)
                     if not self.store.connect(revision,key,snap):
                         raise ValueError("Настройки изменились.")
-                except (ValueError,PermissionError,PilotError):
-                    await self.show(uid,"Ключ или подключение не подтверждены. Прежний ключ не изменён.")
+                except (ValueError,PermissionError,PilotError) as exc:
+                    from .funpay import AccessDenied
+                    if isinstance(exc, TemporaryError):
+                        reason = "FunPay временно недоступен."
+                    elif isinstance(exc, AccessDenied):
+                        status = getattr(exc, "status", None)
+                        reason = f"FunPay отклонил запрос (HTTP {status})." if status in (401,403,429) else "FunPay ограничил доступ."
+                    else:
+                        reason = "Ключ или подключение не подтверждены."
+                    await self.show(uid,reason+" Прежний ключ не изменён.")
                     return
                 self.connected=True
                 self.pending.pop(uid,None)
