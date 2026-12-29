@@ -627,14 +627,14 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
     if page == "branding":
         if not connected or not live.get("snapshot", {}).get("account"):
             return (
-                f"<b>{BRAND}</b>\n⚠️ Для оформления с именем вашего аккаунта сначала подключите FunPay.",
-                [[nav(GOLD)], *tail],
+                f"<b>{BRAND}</b>\n⚠️ Для применения оформления необходимо подключить аккаунт FunPay.",
+                [[nav(GOLD), nav(BACK)]],
             )
         return (
-            f"<b>{BRAND}</b>\nПрименить оформление FunPay • Pilot?\n{SEP}\n"
+            f"<b>{BRAND}</b>\nУстановить фирменное оформление FunPay • Pilot?\n{SEP}\n"
             f"Будут обновлены:\n├ Аватарка бота\n├ Название бота\n└ Описание бота\n{SEP}\n"
             "Подтвердите права на название и изображение, затем нажмите «Применить».",
-            [[yes(RETRY if retry else APPLY)], [no(CANCEL)]],
+            [[yes(RETRY if retry else APPLY), no(CANCEL)]],
         )
     if page == "update":
         return _update(target, check_error)
