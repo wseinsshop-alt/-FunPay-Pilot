@@ -289,7 +289,6 @@ class Engine:
                 c.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (row[0],))
                 continue
             c.execute("INSERT INTO tickets VALUES(?,NULL,'draft',?,?)", (order, now, now))
-            c.execute("INSERT OR IGNORE INTO stats VALUES(?,?,?)", ("support", row[0], now))
 
     def tick(self, now=None):
         now = int(time.time() if now is None else now)
