@@ -9,7 +9,7 @@ from . import adapter, branding, updater
 from . import views as v
 from .catalog import GROUPS, METHODS, NOTICES
 from .errors import InputError
-from .funpay import PilotError, TemporaryError
+from .funpay import PilotError
 from .inventory import clean_name, valid_id, valid_lot
 from .validation import CLOCK, day_numbers, preview_template, threshold
 
@@ -94,7 +94,7 @@ class Dialogs:
                 )
             elif not adapter.chat_input_allowed():
                 await self.show(
-                    uid, "Ввод ключа в чате отключён. Используйте защищённую команду key на VPS."
+                    uid, "Ввод ключа в чате отключён. На VPS выполните sudo funpay-pilot-ctl key."
                 )
             else:
                 await self.prompt(
@@ -294,13 +294,8 @@ class Dialogs:
                 return
             try:
                 snap = await asyncio.to_thread(adapter.replace_key, s, t.strip(), prompt.generation)
-            except TemporaryError:
-                await self.show(uid, "Нет связи. Ключ не заменён. Повторите ввод позже или отмените.")
-                return
-            except PilotError:
-                await self.show(
-                    uid, "Доступ не подтверждён. Прежний ключ не изменён. Повторите ввод или отмените."
-                )
+            except PilotError as exc:
+                await self.show(uid, adapter.key_failure(exc) + " Прежний ключ не изменён.")
                 return
             self.key_changed.set()
             await self.finish(

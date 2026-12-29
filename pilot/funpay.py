@@ -32,6 +32,22 @@ class PilotError(Exception):
     pass
 
 
+class ResponseError(PilotError):
+    """Report only the status code, never a response or redirect target."""
+
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"FunPay HTTP {status}. Запрос остановлен.")
+
+
+class ProfileError(PilotError):
+    """The existing account response cannot confirm an identity."""
+
+
+class SessionMissing(PilotError):
+    """The response explicitly indicates a signed-out session."""
+
+
 class TemporaryError(PilotError):
     """Network disruption, distinct from an access denial or an invalid session."""
 
@@ -102,12 +118,17 @@ def parse_account(html):
     body = root.first(tag="body")
     try:
         data = json.loads(body.attrs["data-app-data"]) if body else {}
-        user_id = int(data.get("userId", 0))
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise PilotError("Не удалось распознать страницу профиля.") from exc
+        raw_id = data["userId"]
+        if raw_id in (None, False, 0, "0", ""):
+            raise SessionMissing("На странице нет активного сеанса.")
+        if type(raw_id) not in (str, int):
+            raise ValueError
+        user_id = int(raw_id)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ProfileError("Не удалось распознать страницу профиля.") from None
     username = value(root, "user-link-name")
     if not username or user_id <= 0:
-        raise PilotError("Сеанс не подтверждён: проверьте доступ к своему аккаунту.")
+        raise ProfileError("Не удалось подтвердить имя и ID профиля.")
     return {
         "id": user_id,
         "username": username,
@@ -298,14 +319,16 @@ class FunPayClient:
                 body = r.read(8 * 1024 * 1024 + 1)
         except HTTPError as exc:
             if exc.code in (401, 403, 429):
-                raise AccessDenied("Чтение отклонено или ограничено.") from None
+                error = AccessDenied("Чтение отклонено или ограничено.")
+                error.status = exc.code
+                raise error from None
             if 500 <= exc.code < 600:
                 raise TemporaryError("Сервис временно недоступен.") from None
-            raise PilotError(f"FunPay: HTTP {exc.code}; запрос остановлен.") from None
+            raise ResponseError(exc.code) from None
         except (URLError, TimeoutError, OSError):
             raise TemporaryError("Ошибка сети FunPay.") from None
         if len(body) > 8 * 1024 * 1024:
-            raise PilotError("Ответ слишком большой.")
+            raise ProfileError("Ответ слишком большой.")
         return body.decode("utf-8", errors="replace")
 
     def profile(self):

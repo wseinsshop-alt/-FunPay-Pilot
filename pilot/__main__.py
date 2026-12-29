@@ -235,8 +235,8 @@ def main():
     except TelegramError as exc:
         print(f"Ошибка Telegram. {exc}", file=sys.stderr)
         return 1
-    except PilotError:
-        print("Доступ не подтверждён. Прежний ключ не изменён.", file=sys.stderr)
+    except PilotError as exc:
+        print(adapter.key_failure(exc) + " Прежний ключ не изменён.", file=sys.stderr)
         return 1
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, InvalidOperation):
         # Never print arbitrary JSON, filesystem secrets, or Telegram URLs.

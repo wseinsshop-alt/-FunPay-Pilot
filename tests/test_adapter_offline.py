@@ -30,6 +30,33 @@ class AdapterTests(unittest.TestCase):
         options.start()
         self.addCleanup(options.stop)
 
+    def test_key_input_and_response_diagnostics(self):
+        client = FunPayClient(FAKE, "Offline")
+        with patch.object(adapter, "FunPayClient", return_value=client) as factory:
+            client.opener.open = Mock(return_value=io.BytesIO(ACCOUNT.encode()))
+            adapter.replace_key(self.s, "  golden_key=" + FAKE + ";  ")
+            self.assertEqual(factory.call_args.args[0], FAKE)
+            self.assertEqual(adapter.load_key(self.s), FAKE)
+            for raw, expected in [
+                (b"<body></body>", "распознать"),
+                (b"""<body data-app-data='{"userId":0}'>""", "сеанс"),
+            ]:
+                client.opener.open = Mock(return_value=io.BytesIO(raw))
+                with self.assertRaises(PilotError) as err:
+                    adapter.replace_key(self.s, "x" * 32)
+                self.assertIn(expected, adapter.key_failure(err.exception))
+                self.assertEqual(adapter.load_key(self.s), FAKE)
+            for status in (302, 401, 403, 429):
+                client.opener.open = Mock(side_effect=HTTPError(FAKE, status, FAKE, {}, None))
+                with self.assertRaises(PilotError) as err:
+                    adapter.replace_key(self.s, "x" * 32)
+                self.assertIn(str(status), adapter.key_failure(err.exception))
+                self.assertNotIn(FAKE, adapter.key_failure(err.exception))
+                self.assertEqual(adapter.load_key(self.s), FAKE)
+            with self.assertRaises(ValueError):
+                adapter.replace_key(self.s, "golden_key=" + FAKE + "; other=x")
+            self.assertEqual(adapter.load_key(self.s), FAKE)
+
     def test_existing_paths_full_data_flow_no_network(self):
         client = FunPayClient(FAKE, "Offline")
         bodies = [

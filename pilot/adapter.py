@@ -13,7 +13,17 @@ from cryptography.fernet import InvalidToken
 
 from .catalog import NOTICES
 from .errors import InputError
-from .funpay import AccessDenied, EventPlugins, FunPayClient, PilotError, TemporaryError, order_counts
+from .funpay import (
+    AccessDenied,
+    EventPlugins,
+    FunPayClient,
+    PilotError,
+    ProfileError,
+    ResponseError,
+    SessionMissing,
+    TemporaryError,
+    order_counts,
+)
 
 
 def permitted():
@@ -31,6 +41,27 @@ def active(live, now=None):
         and type(checked) in (float, int)
         and 0 <= (time.time() if now is None else now) - checked < 300
     )
+
+
+def key_failure(exc):
+    """Never include raw response bodies, exception text or candidate credentials."""
+    if isinstance(exc, ResponseError):
+        if 300 <= exc.status < 400:
+            return f"FunPay вернул перенаправление (HTTP {exc.status}). Проверка остановлена."
+        return f"Ошибка ответа FunPay (HTTP {exc.status})."
+    if isinstance(exc, SessionMissing):
+        return "FunPay не подтвердил активный сеанс. Проверьте вход в свой аккаунт."
+    if isinstance(exc, ProfileError):
+        return "Не удалось распознать профиль на странице FunPay. Корректность ключа неизвестна."
+    if isinstance(exc, TemporaryError):
+        return "Сеть или сервер FunPay временно недоступны. Повторите позже."
+    if isinstance(exc, AccessDenied):
+        return {
+            401: "FunPay не подтвердил авторизацию (HTTP 401).",
+            403: "FunPay запретил чтение (HTTP 403). Проверка остановлена.",
+            429: "FunPay ограничил частоту запросов (HTTP 429). Дождитесь снятия лимита.",
+        }.get(getattr(exc, "status", None), "FunPay отклонил запрос.")
+    return "Доступ не подтверждён."
 
 
 def validate_key(key):
@@ -89,7 +120,7 @@ def profile_snapshot(profile, orders, details, now):
         or len(username) > 80
         or not username.isprintable()
     ):
-        raise PilotError("Профиль не подтверждён.")
+        raise ProfileError("Профиль не подтверждён.")
     snap = {
         "account": username,
         "scope": "page",
@@ -126,6 +157,10 @@ def profile_snapshot(profile, orders, details, now):
 def replace_key(store, key, expected_generation=None):
     """Call the existing profile check before committing any credential or switching state."""
     generation = store.get("generation", 0) if expected_generation is None else expected_generation
+    if isinstance(key, str):
+        key = key.strip()
+        if key.startswith("golden_key="):
+            key = key.removeprefix("golden_key=").removesuffix(";").strip()
     client = reader(key)
     profile = client.profile()
     now = time.time()
