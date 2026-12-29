@@ -429,13 +429,13 @@ class Bot(Dialogs):
 
     async def _notification_loop(self, stop):
         """Notifications and scheduled work cannot delay reception of menu buttons."""
-        delay = 2
+        delay = 5
         while not stop.is_set():
             try:
                 self.update_notice()
                 self.engine.tick()
                 await self.notify(stop)
-                delay = 2
+                delay = 5
             except (TelegramError, ValueError, sqlite3.Error, OSError) as exc:
                 if isinstance(exc, TelegramError) and exc.code in (401, 409):
                     raise InputError("Проверьте токен Telegram и второй экземпляр бота.") from None
