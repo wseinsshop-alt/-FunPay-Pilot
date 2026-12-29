@@ -227,8 +227,10 @@ def build(source, commit):
 
 
 def test_release(path):
+    stage = "проверка зависимостей pip"
     try:
         process("nobody", [python(), "-m", "pip", "check"], cwd=path, timeout=30)
+        stage = "офлайн-тесты deploy/offline.py"
         # Never pass bot.env to the suite. Unit tests use only temporary directories and mocks.
         process(
             "nobody",
@@ -237,9 +239,14 @@ def test_release(path):
             timeout=150,
         )
         if (path / "assets/avatar.jpg").exists():
+            stage = "проверка JPEG"
             app(path, "check-avatar")
-    except subprocess.SubprocessError:
-        raise Failure("Проверка зависимостей, JPEG или офлайн-тесты не пройдены.") from None
+    except subprocess.TimeoutExpired:
+        raise Failure(f"Истекло время проверки — {stage}.") from None
+    except subprocess.CalledProcessError as exc:
+        raise Failure(f"Ошибка на этапе «{stage}» (код {exc.returncode}).") from None
+    except (OSError, KeyError, subprocess.SubprocessError):
+        raise Failure(f"Не удалось запустить этап «{stage}».") from None
 
 
 def current():

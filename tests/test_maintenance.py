@@ -3,6 +3,7 @@
 import json
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
@@ -107,6 +108,20 @@ class MaintenanceTests(unittest.TestCase):
 
     def status(self):
         return json.loads((m.BASE / "update-status").read_text())
+
+    def test_release_checks_report_only_failed_stage(self):
+        (self.root / "assets").mkdir()
+        (self.root / "assets/avatar.jpg").touch()
+        for index, label in enumerate(("pip", "офлайн-тесты", "JPEG")):
+            error = subprocess.CalledProcessError(1, ["private"], stderr=b"private")
+            with (
+                self.subTest(stage=label),
+                patch.object(m, "app", side_effect=error),
+                patch.object(m, "process", side_effect=[None] * index + [error]),
+                self.assertRaisesRegex(m.Failure, label) as failure,
+            ):
+                m.test_release(self.root)
+            self.assertNotIn("private", str(failure.exception))
 
     def test_build_permissions_and_local_asset_retention(self):
         # The public archive need not redistribute an unlicensed asset.

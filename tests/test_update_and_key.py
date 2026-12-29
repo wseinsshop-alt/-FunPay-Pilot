@@ -35,7 +35,10 @@ class UpdateAndKeyTests(unittest.TestCase):
 
     def test_single_request(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"PILOT_DATA": tmp}):
+            with (
+                patch.dict(os.environ, {"PILOT_DATA": tmp}),
+                patch.object(updater, "STATUS", Path(tmp) / "status"),
+            ):
                 self.assertTrue(updater.request_update())
                 self.assertFalse(updater.request_update())
                 self.assertTrue((Path(tmp) / "update.request").is_file())

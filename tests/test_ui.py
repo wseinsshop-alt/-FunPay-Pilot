@@ -253,10 +253,22 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         await self.go(v.BRAND, v.APPLY)
         self.assertNotIn(v.APPLY, self.choices())
 
+    async def test_same_version_different_commit_is_not_current(self):
+        with (
+            patch.object(updater, "COMMIT", "b" * 40),
+            patch.object(updater, "installed", return_value=True),
+            patch.object(updater, "latest_release", return_value=Release("a" * 40, updater.__version__)),
+        ):
+            text, _ = await self.go("/start", v.SETTINGS, v.UPDATE)
+            self.assertIn("коммит main отличается", text)
+            self.assertNotIn("Установлена последняя версия", text)
+            self.assertNotIn(v.INSTALL, self.choices())
+
     async def test_failed_version_does_not_reuse_cache(self):
         self.s.set("remote_version", "9.9.9")
         target = Release("d" * 40, "9.0.0")
         with (
+            patch.object(updater, "COMMIT", "a" * 40),
             patch.object(updater, "installed", return_value=True),
             patch.object(
                 updater,
