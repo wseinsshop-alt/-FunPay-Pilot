@@ -1,0 +1,35 @@
+[Unit]
+Description=FunPay Pilot
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/funpay-pilot-dev/current/src/pilot/__init__.py
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=120
+TimeoutStopSec=45
+User=funpay-pilot-dev
+Group=funpay-pilot-dev
+WorkingDirectory=/opt/funpay-pilot-dev/current/src
+EnvironmentFile=/opt/funpay-pilot-dev/bot.env
+Environment=PILOT_MAINTENANCE_DIR=/opt/funpay-pilot-dev/requests
+ExecStart=/opt/funpay-pilot-dev/current/venv/bin/python -B -m pilot
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/opt/funpay-pilot-dev/data /opt/funpay-pilot-dev/requests
+MemoryMax=600M
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target

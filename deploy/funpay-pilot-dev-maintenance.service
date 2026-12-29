@@ -1,0 +1,11 @@
+[Unit]
+Description=FunPay Pilot maintenance
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /opt/funpay-pilot-dev/admin/manager.py request
+TimeoutStartSec=25min
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes

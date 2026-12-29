@@ -1,0 +1,511 @@
+"""Fixed-purpose systemd helper for FunPay Pilot. Stdlib only, never imports release code."""
+
+import base64
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BASE=Path("/opt/funpay-pilot-dev")
+UNITS=Path("/etc/systemd/system")
+USER="funpay-pilot-dev"
+BOT=USER+".service"
+WATCH=USER+"-maintenance.path"
+WORKER=USER+"-maintenance.service"
+FILES=(BOT,WATCH,WORKER)
+REPO="https://github.com/wseinsshop-alt/-FunPay-Pilot.git"
+DB="pilot-dev.sqlite3"
+STAMP=b"FunPay Pilot v1\n"
+AVATAR="78e0388a1d3a1011387de763f409de0698ebfc79303911a83bd3d5161bfc26be"
+FLAGS={
+    "1":"PILOT_RAISE_ALLOWED","2":"PILOT_REVIEW_REPLIES_ALLOWED","3":"PILOT_BUYER_MESSAGES_ALLOWED",
+    "4":"PILOT_SUPPORT_TICKETS_ALLOWED","5":"PILOT_DELIVERY_ALLOWED","6":"PILOT_SLEEP_LOTS_ALLOWED",
+}
+ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C.UTF-8","PYTHONNOUSERSITE":"1",
+     "PIP_DISABLE_PIP_VERSION_CHECK":"1","PIP_NO_CACHE_DIR":"1","GIT_TERMINAL_PROMPT":"0",
+     "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null"}
+
+
+class Failure(Exception):
+    pass
+
+
+def require(condition,message="Проверка безопасности установки не пройдена."):
+    if not condition:
+        raise Failure(message)
+
+
+def step(i,title):
+    color=sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM")!="dumb"
+    a,b,end=("\033[1;96m","\033[1;95m","\033[0m") if color else ("","","")
+    meter=("  "+b+"━━"*i+"┄┄"*(5-i)+end) if color and shutil.get_terminal_size().columns>=65 else ""
+    print(f"\n  {a}{i:02}/05{end}  {title}{meter}",flush=True)
+
+
+def atomic(path,data,mode=0o600):
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".pilot-")
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(data)
+            os.fchmod(fd,mode)
+            stream.flush()
+            os.fsync(fd)
+        os.replace(tmp,path)
+        directory=os.open(path.parent,os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def safe(path,limit=1_000_000):
+    st=path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size<=limit)
+    return path.read_bytes()
+
+
+def version(src):
+    raw=safe(src/"pilot"/"__init__.py",8192).decode()
+    found=re.findall(r'^__version__\s*=\s*["\x27](\d{1,8}\.\d{1,8}\.\d{1,8})["\x27]\s*$',raw,re.M)
+    require(len(found)==1,"Нет однозначной версии сборки.")
+    return found[0]
+
+
+def validate_job(job,now):
+    require(isinstance(job,dict) and isinstance(job.get("id"),str) and re.fullmatch("[0-9a-f]{32}",job["id"]))
+    require(type(job.get("created")) is int and 0<=now-job["created"]<=180)
+    fields={"action","id","created"}
+    if job.get("action")=="update":
+        fields.update(("sha","version"))
+        require(re.fullmatch("[0-9a-f]{40}",str(job.get("sha"))))
+        require(re.fullmatch(r"\d{1,8}\.\d{1,8}\.\d{1,8}",str(job.get("version"))))
+    else:
+        require(job.get("action")=="remove")
+    require(set(job)==fields)
+
+
+def read_config(path):
+    values={}
+    for line in safe(path,16384).decode().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key,sep,value=line.partition("=")
+        require(sep and re.fullmatch(r"PILOT_[A-Z_]+",key) and key not in values and value.isprintable(),
+                "Некорректный bot.env. Файл сохранён.")
+        values[key]=value
+    validate_config(values)
+    return values
+
+
+def validate_config(values):
+    parts=values.get("PILOT_ADMINS","").split(",")
+    require(1<=len(parts)<=20 and all(re.fullmatch("[1-9][0-9]{0,15}",v) and int(v)<2**52 for v in parts),
+            "Проверьте Telegram ID администраторов.")
+    require(re.fullmatch(r"[1-9][0-9]{0,19}:[a-zA-Z0-9_-]{1,128}",values.get("PILOT_TOKEN","")),
+            "Проверьте формат токена Telegram.")
+
+
+def collect_config():
+    with open("/dev/tty","w",encoding="utf-8",buffering=1) as tty, open("/dev/tty","r",encoding="utf-8") as reader:
+        require(tty.isatty(),"Нужен интерактивный терминал.")
+        admins=getpass.getpass("    Telegram ID через запятую (скрытый ввод)  ›  ",stream=tty)
+        token=getpass.getpass("    Токен бота (скрытый ввод)  ›  ",stream=tty)
+        values={"PILOT_ADMINS":",".join(v.strip() for v in admins.split(",")),"PILOT_TOKEN":token.strip()}
+        validate_config(values)
+        print("    Разрешено чтение вашего аккаунта FunPay? [y/N] ",end="",file=tty,flush=True)
+        allowed=reader.readline().strip().casefold() in {"y","yes","да","д"}
+        values["PILOT_READ_ALLOWED"]=str(int(allowed))
+        grants=""
+        if allowed:
+            print("    Выберите только разрешённые площадкой операции\n"
+                  "    1  Поднятие       2  Ответы на отзывы    3  Напоминания\n"
+                  "    4  Поддержка      5  Выдача              6  Лоты во сне\n"
+                  "    Номера через запятую или Enter для режима чтения  ›  ",file=tty,end="",flush=True)
+            grants=reader.readline().strip().replace(" ","")
+            require(not grants or re.fullmatch("[1-6](,[1-6])*",grants),"Неизвестный пункт.")
+        values.update({flag:str(int(n in grants)) for n,flag in FLAGS.items()})
+        return values
+
+
+def copy_source(src,dest):
+    dest.mkdir(mode=0o755)
+    dest.chmod(0o755)
+    for folder in ("pilot","deploy","tests","docs"):
+        origin=src/folder
+        require(not origin.is_symlink() and origin.is_dir())
+        (dest/folder).mkdir()
+        (dest/folder).chmod(0o755)
+        for file in origin.iterdir():
+            if file.name.startswith(".") or file.name=="__pycache__":
+                continue
+            require(file.suffix in {".py",".sql",".md",".txt",".path",".service"} and not file.is_symlink())
+            atomic(dest/folder/file.name,safe(file),0o644)
+    for name in ("install.sh","uninstall.sh","requirements.lock","README.md"):
+        atomic(dest/name,safe(src/name),0o755 if name.endswith(".sh") else 0o644)
+    avatar=src/"assets/avatar.jpg"
+    if avatar.is_file():
+        require(not avatar.parent.is_symlink() and hashlib.sha256(safe(avatar)).hexdigest()==AVATAR)
+        (dest/"assets").mkdir()
+        (dest/"assets").chmod(0o755)
+        atomic(dest/"assets/avatar.jpg",safe(avatar),0o644)
+
+
+class Manager:
+    def __init__(self,base=BASE,units=UNITS):
+        self.base=base
+        self.units=units
+        self.data=base/"data"
+        self.current=base/"current"
+        self.env=base/"bot.env"
+        self.hold=base/"hold"
+        self.marker=base/".pilot-install"
+        self.releases=base/"releases"
+        self.backups=base/"backups"
+        self.requests=base/"requests"
+        self.admin=base/"admin"
+        self.uid=self.gid=None
+
+    def system(self,*args,check=True):
+        return subprocess.run(["systemctl",*args],check=check,env=ENV,timeout=160).returncode
+
+    def owner(self,path,mode):
+        require(not path.is_symlink())
+        os.chown(path,self.uid,self.gid,follow_symlinks=False)
+        path.chmod(mode)
+
+    def verify_root(self,install=False):
+        require(not self.base.is_symlink() and self.base.resolve()==self.base)
+        if self.base.exists():
+            st=self.base.stat()
+            require(st.st_uid==0 and not st.st_mode & 0o022)
+        for path in (self.data,self.admin,self.env,self.releases,self.backups,self.requests,self.hold,self.marker):
+            require(not path.is_symlink())
+        if self.marker.exists():
+            require(safe(self.marker)==STAMP)
+        else:
+            require(install,"Установка Pilot не найдена.")
+            if self.base.exists() and any(self.base.iterdir()):
+                require(self.current.is_symlink() and self.env.is_file() and self.data.is_dir(),
+                        "Каталог занят. Установка остановлена.")
+        if self.current.is_symlink():
+            prev=self.current.resolve(strict=True)
+            require(prev.parent==self.releases and prev.name.startswith("build."))
+        else:
+            require(not self.current.exists())
+        for name in FILES:
+            path=self.units/name
+            require(not path.is_symlink())
+            if path.exists():
+                require(str(self.base).encode() in safe(path),"Имя службы занято другой установкой.")
+
+    def account(self,install):
+        try:
+            user=pwd.getpwnam(USER)
+        except KeyError:
+            require(install)
+            subprocess.run(["useradd","--system","--user-group","--no-create-home","--home-dir",str(self.base),
+                            "--shell","/usr/sbin/nologin",USER],check=True,env=ENV)
+            user=pwd.getpwnam(USER)
+            atomic(self.base/".created-user",b"1\n")
+        require(user.pw_uid>0 and user.pw_shell in ("/usr/sbin/nologin","/sbin/nologin")
+                and user.pw_dir in (str(self.base),"/home/"+USER,"/nonexistent"),"Проверьте служебную учётную запись Pilot.")
+        self.uid,self.gid=user.pw_uid,user.pw_gid
+
+    def setup(self):
+        self.verify_root(install=True)
+        for directory,mode in ((self.base,0o755),(self.releases,0o755),(self.admin,0o755),(self.backups,0o700)):
+            directory.mkdir(exist_ok=True)
+            directory.chmod(mode)
+        self.account(True)
+        self.requests.mkdir(exist_ok=True)
+        self.owner(self.requests,0o700)
+        atomic(self.marker,STAMP)
+
+    def status(self,job,state):
+        atomic(self.base/"status.json",json.dumps({"id":job["id"],"state":state}).encode(),0o644)
+
+    def as_bot(self,release,*args,config=False,timeout=180):
+        env={**ENV,"HOME":"/nonexistent","PILOT_DEV_DATA":str(self.data),"PILOT_KEY_FILE":str(self.data/"stock.key")}
+        subprocess.run([str(release/"venv/bin/python"),"-B",*args],cwd=release/"src",env=env,
+                       user=self.uid,group=self.gid,extra_groups=[],check=True,timeout=timeout,umask=0o077)
+
+    def build(self,src):
+        release=Path(tempfile.mkdtemp(dir=self.releases,prefix="build."))
+        release.chmod(0o755)
+        try:
+            copy_source(src,release/"src")
+            version(release/"src")
+            lock=release/"src/requirements.lock"
+            lines=safe(lock).decode().splitlines()
+            require(lines and all(re.fullmatch(r"[A-Za-z0-9._-]+==[A-Za-z0-9.]+(?: --hash=sha256:[0-9a-f]{64})+",line)
+                                  for line in lines),"Зависимости должны быть закреплены хешами.")
+            subprocess.run([sys.executable,"-I","-m","venv",str(release/"venv")],check=True,env=ENV,timeout=90,umask=0o022)
+            subprocess.run([str(release/"venv/bin/python"),"-I","-m","pip","install","--quiet",
+                            "--only-binary=:all:","--require-hashes","-r",str(lock)],check=True,env=ENV,timeout=420,umask=0o022)
+            self.as_bot(release,"-m","pip","check")
+            step(3,"Офлайн-тесты сборки")
+            require(len(list((release/"src/tests").glob("test_*.py")))>=3,"Нет тестов.")
+            self.as_bot(release,"-m","unittest","discover","-s","tests","-q",timeout=300)
+            return release
+        except BaseException:
+            shutil.rmtree(release)
+            raise
+
+    def configure(self,values):
+        settings={**values,"PILOT_DEV_DATA":str(self.data),"PILOT_KEY_FILE":str(self.data/"stock.key"),
+                  "PILOT_AVATAR_FILE":str(self.data/"avatar.jpg")}
+        validate_config(settings)
+        atomic(self.env,"".join(f"{k}={v}\n" for k,v in settings.items()).encode())
+
+    def stage_data(self,release,backup):
+        """The old directory stays under root-only backup until the new service is healthy."""
+        self.data.mkdir()
+        original=backup/"data"
+        if original.exists():
+            for item in original.iterdir():
+                st=item.lstat()
+                require(stat.S_ISREG(st.st_mode) and st.st_nlink==1,"Недопустимый файл в каталоге данных.")
+                shutil.copyfile(item,self.data/item.name,follow_symlinks=False)
+        key=self.data/"stock.key"
+        if not key.exists():
+            require(not (self.data/DB).exists(),"Утерян существующий ключ шифрования. Автозамена запрещена.")
+            atomic(key,base64.urlsafe_b64encode(secrets.token_bytes(32))+b"\n")
+        for avatar in (release/"src/assets/avatar.jpg",Path("/root/funpay-pilot-avatar.jpg")):
+            if avatar.is_file() and not avatar.is_symlink() and avatar.stat().st_size<=1_000_000:
+                data=safe(avatar)
+                if hashlib.sha256(data).hexdigest()==AVATAR:
+                    atomic(self.data/"avatar.jpg",data)
+                    break
+        for path in self.data.iterdir():
+            self.owner(path,0o600)
+        self.owner(self.data,0o700)
+        self.as_bot(release,"-m","pilot","prepare",config=True)
+
+    def switch(self,target):
+        if target is None:
+            self.current.unlink(missing_ok=True)
+            return
+        require(target.is_dir() and target.resolve().parent==self.releases)
+        link=self.base/(".next-"+secrets.token_hex(8))
+        link.symlink_to(target)
+        os.replace(link,self.current)
+
+    def install_files(self,release):
+        src=release/"src"
+        atomic(self.admin/"manager.py",safe(src/"deploy/manager.py"),0o644)
+        atomic(self.admin/"uninstall.sh",safe(src/"uninstall.sh"),0o755)
+        for name in FILES:
+            atomic(self.units/name,safe(src/"deploy"/name),0o644)
+        self.system("daemon-reload")
+        self.system("enable",BOT,WATCH)
+        self.system("start",WATCH)
+
+    def start(self):
+        self.system("restart",BOT)
+        self.system("is-active","--quiet",BOT)
+
+    def activate(self,release,job,config=None):
+        require(not self.hold.exists(),"Сначала завершите откат предыдущей установки.")
+        previous=self.current.resolve(strict=True) if self.current.is_symlink() else None
+        existing=(self.units/BOT).is_file()
+        backup=self.backups/job["id"]
+        backup.mkdir(mode=0o700)
+        managed=[self.env,self.admin/"manager.py",self.admin/"uninstall.sh",*(self.units/name for name in FILES)]
+        for path in managed:
+            if path.exists():
+                atomic(backup/path.name,safe(path))
+        prior={"previous":previous.name if previous else None,"had_data":self.data.exists(),
+               "had_unit":existing,"install":config is not None}
+        atomic(backup/"state",json.dumps(prior).encode())
+        atomic(self.hold,job["id"].encode())
+        try:
+            if existing:
+                self.system("stop",BOT)
+            if self.data.exists():
+                os.replace(self.data,backup/"data")
+            if config is not None:
+                self.configure(config)
+            self.stage_data(release,backup)
+            self.status(job,"activating")
+            self.switch(release)
+            if config is not None:
+                self.install_files(release)
+            step(5,"Запуск и проверка Telegram")
+            self.start()
+            self.status(job,"ok")
+            self.hold.unlink()
+        except BaseException:
+            self.rollback(job)
+            raise
+        return backup
+
+    def rollback(self,job):
+        require(safe(self.hold).decode()==job["id"])
+        backup=self.backups/job["id"]
+        require(not backup.is_symlink() and backup.is_dir())
+        state=json.loads(safe(backup/"state"))
+        try:
+            if (self.units/BOT).exists():
+                self.system("stop",BOT)
+            if (backup/"data").exists():
+                if self.data.exists():
+                    os.replace(self.data,backup/"failed-data")
+                os.replace(backup/"data",self.data)
+            elif not state["had_data"] and self.data.exists():
+                os.replace(self.data,backup/"failed-data")
+            prev=state["previous"]
+            if prev:
+                require(re.fullmatch(r"build\.[a-zA-Z0-9_-]+",prev))
+            self.switch(self.releases/prev if prev else None)
+            if state["install"]:
+                if not (backup/WATCH).exists() and (self.units/WATCH).exists():
+                    self.system("disable","--now",WATCH)
+                if not state["had_unit"] and (self.units/BOT).exists():
+                    self.system("disable",BOT)
+                for path in (self.env,self.admin/"manager.py",self.admin/"uninstall.sh",*(self.units/n for n in FILES)):
+                    saved=backup/path.name
+                    if saved.exists():
+                        atomic(path,safe(saved),0o600 if path==self.env else 0o644)
+                    else:
+                        path.unlink(missing_ok=True)
+                self.system("daemon-reload")
+            if state["had_unit"] and prev:
+                self.start()
+            self.status(job,"rollback" if prev else "aborted")
+            self.hold.unlink()
+        except BaseException:
+            self.status(job,"failed")
+            raise Failure("Не удалось подтвердить восстановление. Сохранены данные и журнал отката.") from None
+
+    def space(self):
+        need=sum(p.lstat().st_size for p in self.data.iterdir()) if self.data.exists() else 0
+        require(shutil.disk_usage(self.base).free>400*1024*1024+need*2,"Мало места для новой версии и копии.")
+
+    def install(self,src):
+        self.setup()
+        if self.hold.exists():
+            jobid=safe(self.hold).decode()
+            require(re.fullmatch("[0-9a-f]{32}",jobid))
+            self.rollback({"id":jobid})
+        self.space()
+        step(2,"Защищённая конфигурация и Python venv")
+        config=read_config(self.env) if self.env.exists() else collect_config()
+        release=self.build(src)
+        step(4,"Резервная копия и подготовка базы")
+        backup=self.activate(release,{"id":secrets.token_hex(16)},config)
+        print(f"\n  ✓  FunPay Pilot {version(release/'src')} запущен. Откройте /start в Telegram.")
+        if (backup/"data").exists():
+            print(f"     Копия данных  {backup}")
+        print("     MIT  ·  Kewanmov (Auto Ticket)  ·  yungspiderq (OrdersDashboard)")
+        print("     MIT  ·  funpayhub и Qvvonk (FunPayBotEngine)")
+        print("     Advanced Profile Stat  ·  @sidor0912, функциональный ориентир")
+        print(f"     Уведомления об авторстве  {self.current}/src/docs/THIRD_PARTY_NOTICES.txt\n")
+
+    def checkout(self,src,job):
+        subprocess.run(["git","clone","--quiet","--branch","main","--single-branch","--depth","1",REPO,str(src)],
+                       check=True,env=ENV,timeout=120)
+        actual=subprocess.check_output(["git","-C",str(src),"rev-parse","HEAD"],env=ENV,timeout=10).decode().strip()
+        require(actual==job["sha"] and version(src)==job["version"],"Состав main изменился. Повторите проверку.")
+        require(tuple(map(int,version(src).split(".")))>tuple(map(int,version(self.current/"src").split("."))),
+                "Доступно только обновление на более новую версию.")
+
+    def request(self):
+        self.verify_root()
+        self.account(False)
+        incoming=self.requests/"request.json"
+        if not incoming.exists() and not incoming.is_symlink():
+            return
+        taken=self.base/(".job-"+secrets.token_hex(8))
+        os.replace(incoming,taken)
+        try:
+            st=taken.lstat()
+            require(st.st_uid==self.uid and stat.S_ISREG(st.st_mode) and st.st_size<=1024 and st.st_nlink<=2)
+            job=json.loads(taken.read_bytes())
+            validate_job(job,int(time.time()))
+        finally:
+            if not taken.is_dir() or taken.is_symlink():
+                taken.unlink(missing_ok=True)
+        require(not self.hold.exists())
+        if job["action"]=="remove":
+            self.uninstall()
+            return
+        self.status(job,"preparing")
+        try:
+            self.space()
+            with tempfile.TemporaryDirectory() as d:
+                src=Path(d)/"repo"
+                self.checkout(src,job)
+                release=self.build(src)
+        except BaseException:
+            self.status(job,"aborted")
+            raise
+        self.activate(release,job)
+
+    def uninstall(self):
+        self.verify_root()
+        require(not self.hold.exists(),"Сначала завершите обслуживание Pilot.")
+        require(shutil.rmtree.avoids_symlink_attacks)
+        for path in (self.data,self.requests,self.backups,self.releases):
+            require(not os.path.ismount(path))
+        self.system("disable","--now",WATCH)
+        self.system("disable","--now",BOT)
+        require(self.system("is-active","--quiet",BOT,check=False) in (3,4),"Не удалось остановить Pilot.")
+        for name in FILES:
+            (self.units/name).unlink(missing_ok=True)
+        self.system("daemon-reload")
+        created=(self.base/".created-user").exists()
+        if created:
+            self.account(False)
+            require(pwd.getpwnam(USER).pw_dir==str(self.base))
+        shutil.rmtree(self.base)
+        if created:
+            subprocess.run(["userdel",USER],check=True,env=ENV)
+        print("  ✓  Установка FunPay Pilot удалена.")
+
+
+def main():
+    require(os.geteuid()==0,"Запустите через sudo.")
+    os.umask(0o077)
+    manager=Manager()
+    with open("/run/funpay-pilot-dev-install.lock","a") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("Обслуживание Pilot уже выполняется.") from None
+        if sys.argv[1:]==["install"]:
+            manager.install(Path(__file__).resolve().parents[1])
+        elif sys.argv[1:]==["request"]:
+            manager.request()
+        elif sys.argv[1:]==["uninstall"]:
+            manager.verify_root()
+            print(f"  Будут удалены только файлы установки Pilot в {BASE}, включая склады, ключи и локальные копии.")
+            with open("/dev/tty",encoding="utf-8") as tty:
+                print("  Для подтверждения введите УДАЛИТЬ PILOT  ›  ",end="",flush=True)
+                if tty.readline().strip()!="УДАЛИТЬ PILOT":
+                    print("Отмена.")
+                    return
+            manager.uninstall()
+        else:
+            raise Failure("Неизвестный режим.")
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except Failure as exc:
+        raise SystemExit("  ×  "+str(exc)) from None
+    except Exception as exc:
+        raise SystemExit(f"  ×  Ошибка {type(exc).__name__}. Проверьте журнал службы Pilot и status.json.") from None

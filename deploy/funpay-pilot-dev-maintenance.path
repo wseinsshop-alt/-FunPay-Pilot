@@ -1,0 +1,9 @@
+[Unit]
+Description=FunPay Pilot maintenance requests
+
+[Path]
+PathExists=/opt/funpay-pilot-dev/requests/request.json
+Unit=funpay-pilot-dev-maintenance.service
+
+[Install]
+WantedBy=multi-user.target
