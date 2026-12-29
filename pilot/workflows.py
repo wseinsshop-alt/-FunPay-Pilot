@@ -261,7 +261,8 @@ class Engine:
             return
         # Replace legacy draft text only for unsent support notifications.
         pending = c.execute(
-            """SELECT id FROM tasks WHERE plugin='support' AND state='pending' AND due<=? AND message LIKE '🎫 Черновик%'
+            """SELECT id FROM tasks WHERE plugin='support' AND state='pending' AND due<=?
+               AND (message LIKE '🎫 Черновик%' OR message LIKE '🎫 Требуется внимание администратора%')
                AND NOT EXISTS(SELECT 1 FROM notices WHERE task=tasks.id)""",
             (now,),
         ).fetchall()
