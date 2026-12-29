@@ -27,6 +27,8 @@ ALLOWED = {
     "PILOT_GOLDEN_KEY",
     "PILOT_READ_ALLOWED",
     "PILOT_KEY_CHAT",
+    "PILOT_BUYER_MESSAGES_ALLOWED",
+    "PILOT_SUPPORT_TICKETS_ALLOWED",
     "PILOT_USER_AGENT",
 }
 
@@ -57,7 +59,7 @@ def read_config(path):
             r"[a-zA-Z0-9_-]{16,128}", values["PILOT_GOLDEN_KEY"]
         ):
             raise ValueError
-        for key in ("PILOT_READ_ALLOWED", "PILOT_KEY_CHAT"):
+        for key in ("PILOT_READ_ALLOWED", "PILOT_KEY_CHAT", "PILOT_BUYER_MESSAGES_ALLOWED", "PILOT_SUPPORT_TICKETS_ALLOWED"):
             if values.setdefault(key, "0") not in {"0", "1"}:
                 raise ValueError
         if not re.fullmatch(r"[A-Za-z0-9 ._()/:+-]{0,180}", values.get("PILOT_USER_AGENT", "")):
