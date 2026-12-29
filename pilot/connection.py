@@ -25,7 +25,7 @@ def fetch(key):
         try:
             result=getattr(client,operation)()
             if operation=="details":
-                for k in ("balance","available","currency","rating"):
+                for k in ("balance","available","currency","rating","balances","available_balances"):
                     if result.get(k) is not None and result.get(k)!="":
                         snap[k]=result[k]
             elif operation=="rating" and result:
@@ -38,4 +38,16 @@ def fetch(key):
         except PilotError:
             # One missing optional field must not suppress the other reads.
             continue
+    # Optional read-only balance probe: configured existing lot, never a purchase.
+    lot_id = os.environ.get("PILOT_BALANCE_LOT_ID", "").strip()
+    if lot_id and re.fullmatch(r"[1-9][0-9]{0,14}", lot_id):
+        try:
+            result = client.lot_balance(lot_id)
+            for field in ("balances", "available_balances"):
+                if result.get(field):
+                    snap[field] = {**snap.get(field, {}), **result[field]}
+        except (AccessDenied, TemporaryError):
+            raise
+        except PilotError:
+            pass
     return snap
