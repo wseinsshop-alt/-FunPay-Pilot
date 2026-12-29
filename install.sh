@@ -43,7 +43,7 @@ fi
 chmod 0600 /etc/funpay-pilot/bot.env
 old="$(readlink /opt/funpay-pilot/current || true)"
 release="$(mktemp -d /opt/funpay-pilot/releases/build.XXXXXXXX)"
-cp -r pilot "$release/"
+cp -r pilot tests "$release/"
 chmod -R a+rX "$release"
 chmod 0755 "$release"
 if [[ -f /var/lib/funpay-pilot/pilot.sqlite3 ]]; then
@@ -52,6 +52,7 @@ import sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as s,sqlite3.connect(sys.argv[2]) as d:s.backup(d)
 PY
 fi
+(cd "$release" && runuser -u funpay-pilot -- env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q)
 (cd "$release" && runuser -u funpay-pilot -- env PILOT_DATA=/var/lib/funpay-pilot python3 -m pilot check)
 install -m 0644 deploy/funpay-pilot.service /etc/systemd/system/funpay-pilot.service
 ln -sfn "$release" /opt/funpay-pilot/current
