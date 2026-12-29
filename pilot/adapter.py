@@ -33,7 +33,7 @@ def permitted():
 
 
 def chat_input_allowed():
-    return permitted() and os.environ.get("PILOT_KEY_CHAT") == "1"
+    return os.environ.get("PILOT_KEY_CHAT", "1") == "1"
 
 
 def active(live, now=None):
@@ -93,7 +93,13 @@ def load_key(store):
         raise PilotError("Не удалось прочитать ключ.") from None
 
 
+def local_key_pending(store):
+    return bool(store.get("funpay_pending_key_cipher"))
+
+
 def key_configured(store):
+    if local_key_pending(store):
+        return True
     value = store.get("funpay_key_cipher")
     return bool(os.environ.get("PILOT_GOLDEN_KEY")) if value is None else bool(value)
 
@@ -101,6 +107,7 @@ def key_configured(store):
 def disconnect(store):
     with store.tx():
         store.set("funpay_key_cipher", "")
+        store.set("funpay_pending_key_cipher", "")
         store.set("funpay_live", {"connected": False, "reason": "Ключ отключён."})
         store.invalidate()
 
@@ -157,13 +164,45 @@ def profile_snapshot(profile, orders, details, now):
     return snap
 
 
-def replace_key(store, key, expected_generation=None):
-    """Call the existing profile check before committing any credential or switching state."""
-    generation = store.get("generation", 0) if expected_generation is None else expected_generation
+def normalize_key(key):
     if isinstance(key, str):
         key = key.strip()
         if key.startswith("golden_key="):
             key = key.removeprefix("golden_key=").removesuffix(";").strip()
+    validate_key(key)
+    return key
+
+
+def save_local_key(store, key, expected_generation=None):
+    """Encrypt a candidate locally, with no FunPay request or account change."""
+    generation = store.get("generation", 0) if expected_generation is None else expected_generation
+    key = normalize_key(key)
+    with store.tx():
+        if generation != store.get("generation", 0):
+            raise InputError("Настройки изменились. Начните заново.")
+        store.set("funpay_pending_key_cipher", store.cipher.encrypt(key.encode()).decode("ascii"))
+        store.set("funpay_live", {"connected": False, "reason": "Ключ сохранён локально. Не проверен."})
+        store.invalidate()
+    return {}
+
+
+def pending_key(store):
+    try:
+        return store.cipher.decrypt(store.get("funpay_pending_key_cipher").encode("ascii")).decode("ascii")
+    except (InvalidToken, ValueError, UnicodeError, AttributeError):
+        raise PilotError("Не удалось прочитать сохранённый ключ.") from None
+
+
+def enter_key(store, key, expected_generation=None):
+    if not permitted():
+        return save_local_key(store, key, expected_generation)
+    return replace_key(store, key, expected_generation)
+
+
+def replace_key(store, key, expected_generation=None):
+    """Call the existing profile check before committing any credential or switching state."""
+    generation = store.get("generation", 0) if expected_generation is None else expected_generation
+    key = normalize_key(key)
     client = reader(key)
     profile = client.profile()
     now = time.time()
@@ -173,6 +212,7 @@ def replace_key(store, key, expected_generation=None):
             raise InputError("Настройки изменились. Начните заново.")
         store.select_account(profile["id"], profile["username"])
         store.set("funpay_key_cipher", store.cipher.encrypt(key.encode()).decode("ascii"))
+        store.set("funpay_pending_key_cipher", "")
         store.set(
             "funpay_live",
             {
@@ -292,9 +332,13 @@ async def monitor(store, api, admins, stop, changed):
                 paused(store, "Ключ не настроен.")
                 blocked = True
             elif not permitted():
-                paused(store, "Разрешение на чтение не подтверждено. Работает локальный режим.")
+                paused(store, "Ключ сохранён локально. Сетевое подключение отключено." if local_key_pending(store) else "Сетевое подключение отключено.")
                 blocked = True
             if not blocked:
+                if local_key_pending(store):
+                    await asyncio.to_thread(replace_key, store, pending_key(store), generation)
+                    generation = store.get("generation", 0)
+                    client = None
                 if client is None:
                     client = reader(load_key(store))
                 result = await asyncio.to_thread(fetch, client, optional_blocked)
