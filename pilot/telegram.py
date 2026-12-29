@@ -171,34 +171,3 @@ class Telegram:
             self.styled_keyboard = False
             return result
 
-    def _download(self, path):
-        if not isinstance(path, str) or not re.fullmatch(
-            r"documents/[A-Za-z0-9_-]{1,150}\.[Tt][Xx][Tt]", path
-        ):
-            raise InputError("Не удалось проверить путь TXT.")
-        try:
-            with self.opener.open(
-                f"https://api.telegram.org/file/bot{self.token}/{path}", timeout=15
-            ) as stream:
-                raw = stream.read(MAX_TXT + 1)
-        except Exception:
-            raise TelegramError("Не удалось скачать TXT.") from None
-        if len(raw) > MAX_TXT:
-            raise InputError("Файл больше 1 МБ.")
-        return raw
-
-    async def download_txt(self, doc):
-        name = doc.get("file_name")
-        if not isinstance(name, str) or not re.fullmatch(r"[^/\\\x00-\x1f]{1,120}\.[Tt][Xx][Tt]", name):
-            raise InputError("Отправьте документ .txt.")
-        if type(doc.get("file_size")) is not int or not 1 <= doc["file_size"] <= MAX_TXT:
-            raise InputError("Нужен непустой TXT до 1 МБ.")
-        if not isinstance(doc.get("file_id"), str) or not 1 <= len(doc["file_id"]) <= 512:
-            raise InputError("Некорректный документ.")
-        info = await self.call("getFile", file_id=doc["file_id"])
-        if not isinstance(info, dict) or info.get("file_size", doc["file_size"]) != doc["file_size"]:
-            raise InputError("Размер документа изменился.")
-        raw = await asyncio.to_thread(self._download, info.get("file_path"))
-        if len(raw) != doc["file_size"]:
-            raise InputError("Документ получен не полностью.")
-        return raw

@@ -1,5 +1,2 @@
-"""Independent FunPay Pilot panel."""
-
-# fmt: off
-VERSION = __version__ = '0.6.2'
-# fmt: on
+"""FunPay Pilot — development snapshot, not an update release."""
+__version__ = "0.7.0-dev.1"
