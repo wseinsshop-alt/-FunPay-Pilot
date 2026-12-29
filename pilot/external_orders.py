@@ -70,7 +70,10 @@ def read_order(client, order_id):
             raise ValueError
         if {int(match[1]), int(match[2])} != {buyer, client.account["id"]}:
             raise ValueError
-        return item["status"], node
+        status = item["status"]
+        if not isinstance(status, str):
+            raise ValueError
+        return status, node
     except (KeyError, ValueError, TypeError, AttributeError):
         raise PilotError("Заказ или чат покупателя не подтверждён.") from None
 
