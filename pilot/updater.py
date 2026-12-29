@@ -19,7 +19,9 @@ def latest_version():
     match = re.search(r"__version__\s*=\s*['\"](\d+\.\d+\.\d+)['\"]", body)
     if not match:
         raise ValueError("Version not found")
-    return match.group(1)
+    version = match.group(1)
+    version_tuple(version)
+    return version
 
 def update_available(version):
     return version_tuple(version) > version_tuple(__version__)
