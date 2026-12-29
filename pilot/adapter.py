@@ -24,8 +24,8 @@ from .funpay import (
     TemporaryError,
     order_counts,
 )
-from .profile_stats import page_summary
 from .external_orders import process_one
+from .profile_stats import page_summary
 
 
 def permitted():
@@ -303,7 +303,17 @@ async def monitor(store, api, admins, stop, changed):
                 generation = store.get("generation", 0)
                 failures = 0
                 if not stop.is_set() and not changed.is_set():
-                    await asyncio.to_thread(process_one, store, client, load_key(store), generation)
+                    try:
+                        await asyncio.to_thread(process_one, store, client, load_key(store), generation)
+                    except (PilotError, ValueError, OSError):
+                        with store.tx():
+                            if store.get("generation", 0) == generation:
+                                store.set("external_paused", True)
+                                store.queue(
+                                    f"external-paused:{generation}:{int(time.time())}", "notice:system", time.time(),
+                                    "Отправка FunPay приостановлена: проверьте заказ и результат в личном кабинете. "
+                                    "Неопределённые запросы не повторяются автоматически.",
+                                )
         except TemporaryError:
             if generation != store.get("generation", 0):
                 continue
