@@ -88,7 +88,7 @@ def main():
     try:
         s,root=open_store()
         if args.cmd=='run':asyncio.run(start(s,root))
-        elif args.cmd=='check':print('SQLite и ключ склада: OK. FunPay не подключён.')
+        elif args.cmd=='check':print('SQLite и ключ склада: OK. Сеть не проверялась.')
         elif args.cmd=='create-warehouse':print('ID склада:',s.warehouse(args.name))
         elif args.cmd=='import-codes':
             if args.file.stat().st_size>1_000_000:raise ValueError('Файл слишком большой')
@@ -107,7 +107,7 @@ def main():
         elif args.cmd=='snapshot':
             v=snapshot(args.file);old=s.get('snapshot',{})
             if old and (old.get('account')!=v['account'] or old['observed_at']>v['observed_at']):raise ValueError('Другой аккаунт или устаревшие данные')
-            s.set('snapshot',v);print('Локальный снимок сохранён; сайт не подключён')
+            s.set('snapshot',v);print('Локальный снимок сохранён')
         elif args.cmd=='backup':s.backup(args.file);print('Резервная копия создана (ключ хранится отдельно)')
         return 0
     except (ValueError,KeyError,OSError,RuntimeError,TelegramError,InvalidOperation) as e:
