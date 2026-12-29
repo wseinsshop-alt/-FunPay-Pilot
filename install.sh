@@ -31,6 +31,15 @@ PY
   unset token
   chmod 0600 /etc/funpay-pilot/bot.env
 fi
+if ! grep -q '^PILOT_GOLDEN_KEY=' /etc/funpay-pilot/bot.env && [[ -t 0 ]]; then
+  read -r -s -p 'Новый Golden Key своего аккаунта (Enter — пропустить): ' key; echo
+  if [[ -n $key ]]; then
+    [[ $key =~ ^[A-Za-z0-9_-]{16,128}$ ]] || { echo 'Неверный формат ключа'; exit 1; }
+    printf 'PILOT_GOLDEN_KEY=%s\n' "$key" >> /etc/funpay-pilot/bot.env
+    unset key
+  fi
+fi
+chmod 0600 /etc/funpay-pilot/bot.env
 old="$(readlink /opt/funpay-pilot/current || true)"
 release="$(mktemp -d /opt/funpay-pilot/releases/build.XXXXXXXX)"
 cp -r pilot "$release/"
@@ -51,4 +60,4 @@ if ! systemctl restart funpay-pilot.service || ! (sleep 3; systemctl is-active -
   if [[ -n $old && -d $old ]]; then ln -sfn "$old" /opt/funpay-pilot/current; systemctl restart funpay-pilot.service || true; else systemctl stop funpay-pilot.service || true; fi
   echo 'Запуск не удался. Проверьте журнал службы.'; exit 1
 fi
-echo 'Служба запущена. Откройте своего Telegram-бота и отправьте /start. FunPay не подключён.'
+echo 'Служба запущена. Откройте своего Telegram-бота и отправьте /start. Статус FunPay смотрите в меню.'
