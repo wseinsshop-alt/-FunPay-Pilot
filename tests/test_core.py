@@ -12,7 +12,7 @@ from pilot.telegram import keyboard
 class Core(unittest.TestCase):
     def test_home(self):
         text,rows=ui.render("home")
-        self.assertEqual(keyboard(rows)["keyboard"],[[{"text":ui.MENU},{"text":ui.SETTINGS}]])
+        self.assertEqual(keyboard(rows)["keyboard"],[[{"text":ui.MENU},{"text":ui.SETTINGS}],[{"text":ui.REFRESH,"style":"primary"}]])
         self.assertNotIn("Баланс:",text)
         self.assertNotIn("Рейтинг:",text)
         self.assertNotIn("📦 Заказы",text)
@@ -100,7 +100,7 @@ class Core(unittest.TestCase):
         self.assertNotIn("Рейтинг:", text)
         self.assertNotIn("Завершённые:", text)
         self.assertNotIn("(нет данных)", text)
-        self.assertEqual(rows, [[ui.MENU, ui.SETTINGS]])
+        self.assertEqual(rows, [[ui.MENU, ui.SETTINGS],[ui.nav(ui.REFRESH)]])
         self.assertNotIn("Рейтинг", ui.connection_success({"id": 42, "account": "Fixture"}))
 
     def test_page_statistics_and_missing_fields(self):
@@ -116,5 +116,5 @@ class Core(unittest.TestCase):
         self.assertEqual(stats["cancelled"], {"page": {"count": 1}})
         text, _ = ui.render("home", {"sales_stats": stats}, connected=True)
         self.assertIn("За 24 часа: 1 · 25 ₽", text)
-        self.assertIn("На странице: 2 · 25 ₽, 5 $", text)
+        self.assertIn("Учтено: 2 · 25 ₽, 5 $", text)
         self.assertNotIn("За всё время", text)

@@ -2,10 +2,11 @@
 from html import escape
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from . import __version__, settings as cfg
+from . import __version__, settings as cfg, branding
 
 SEP = "━━━━━━━━━━━━━━━━━━"
 MENU, SETTINGS = "🧩 Плагины", "⚙️ Настройки"
+REFRESH = "🔄 Обновить"
 ACCOUNT, SALES = "👤 Аккаунт", "🛍 Продажи"
 GOLD, BRAND = "🔑 Golden Key", "🎨 Оформление"
 UPDATE, NOTIFY = "🔄 Обновление", "🔔 Уведомления"
@@ -74,7 +75,7 @@ def statistics_section(snap, key, title):
     group = snap.get("sales_stats", {}).get(key, {})
     rows = []
     for period, label in (("day", "За 24 часа"), ("week", "За 7 дней"),
-                          ("month", "За 30 дней"), ("page", "На странице")):
+                          ("month", "За 30 дней"), ("page", "Учтено")):
         item = group.get(period, {})
         if type(item.get("count")) is not int:
             continue
@@ -83,7 +84,7 @@ def statistics_section(snap, key, title):
         if amounts is not None:
             count += " · " + amounts
         rows.append((label, count))
-    return section(title + " · загруженная страница", rows)
+    return section(title, rows)
 
 
 def render(page, snap=None, *, connected=False, configured=False, read_allowed=False, options=None):
@@ -108,23 +109,23 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
             ("Доступно к выводу", optional_money(snap, "available_balances", "available")),
             ("Валюта", show_value(snap["currency"]) if present(snap.get("currency")) else None),
         ])
-        scope = " · загруженная страница" if snap.get("scope") == "page" else ""
+        scope = " · недавние" if snap.get("scope") == "page" else ""
         orders = section("<b>📦 Заказы" + scope + "</b>", [
             (label, show_value(snap[key]) if type(snap.get(key)) is int else None)
             for key, label in (("active", "Активные"), ("completed", "Завершённые"),
-                               ("cancelled", "Отменённые"), ("unknown", "Прочие"), ("total", "Всего"))
+                               ("cancelled", "Отменённые"), ("unknown", "Прочие"), ("total", "Учтено"))
             if key != "unknown" or snap.get("unknown", 0) > 0
         ])
         lines[-1] += "\n" + SEP
         lines.extend(block for block in (finance, orders,
-                     statistics_section(snap, "completed", "<b>📈 Продажи</b>"),
-                     statistics_section(snap, "cancelled", "<b>↩️ Возвраты / отмены</b>")) if block)
+                     statistics_section(snap, "completed", "<b>📈 Недавние продажи</b>"),
+                     statistics_section(snap, "cancelled", "<b>↩️ Недавние возвраты</b>")) if block)
         system = "<b>🔌 Система</b>\n├ FunPay: " + status + "\n├ VPS: 🟢 Активен\n└ Активные плагины: 0"
         if type(snap.get("observed_at")) in (int, float):
             stamp = datetime.fromtimestamp(snap["observed_at"], ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M:%S МСК")
             system += "\n" + SEP + "\n🕒 Обновлено: " + stamp
         lines.append(system)
-        return "\n\n".join(lines), [[MENU, SETTINGS]]
+        return "\n\n".join(lines), [[MENU, SETTINGS], [nav(REFRESH)]]
     if page == "settings":
         return (
             f"<b>{SETTINGS}</b>\nУправление аккаунтом, оформлением и работой системы FunPay • Pilot.\n{SEP}\n"
@@ -155,7 +156,8 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
             return f"<b>{BRAND}</b>\n⚠️ Для применения оформления необходимо подключить аккаунт FunPay.", [[nav(GOLD),nav(BACK)]]
         return (
             f"<b>{BRAND}</b>\nУстановить фирменное оформление FunPay • Pilot?\n{SEP}\n"
-            f"Будут обновлены:\n├ Аватарка бота\n├ Название бота\n└ Описание бота\n{SEP}",
+            f"Будут обновлены:\n├ Аватарка бота\n├ Название бота\n└ Описание бота\n{SEP}\n"
+            + escape(branding.description(str(snap.get("account","")))) + f"\n{SEP}",
             [[yes(cfg.APPLY), no(CANCEL)]],
         )
     if page == "notices":
@@ -196,14 +198,14 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
                       "🟢 Установлена последняя версия" if latest else "Нажмите «Проверить версию».")
         return (f"<b>{UPDATE}</b>\n{SEP}\n├ Текущая версия: {__version__}\n"
                 f"├ Последняя версия: {show_value(latest)}\n└ Статус: {escape(status_text)}\n{SEP}\n"
-                "Установка обновлений через Telegram появится вместе с безопасным установщиком.",
+                "Для установки новой сборки используйте install.sh на VPS. Данные и настройки сохраняются.",
                 [[nav(cfg.CHECK_UPDATE)],*tail])
     if page == "reset":
         return (f"<b>{RESET}</b>\nВыберите необходимый способ очистки данных.\n{SEP}\n"
                 f"<b>{cfg.RESET_STATS}</b>\nОбнулит локальные счётчики (уведомлений отправлено: {options.get('notice_count',0)}). "
                 f"Данные FunPay не изменятся.\n{SEP}\n"
                 f"<b>{cfg.FACTORY}</b>\nУдалит ключ и локальные настройки. Telegram-бот продолжит работу.\n{SEP}\n"
-                f"<b>{cfg.REMOVE}</b>\nУдаление всей установки будет доступно после создания установщика. "
+                f"<b>{cfg.REMOVE}</b>\nДля полного удаления используйте uninstall.sh на VPS. "
                 "Аккаунт FunPay не удаляется.\n"+SEP,
                 [[no(cfg.RESET_STATS)],[no(cfg.FACTORY)],[no(cfg.REMOVE)],*tail])
     title = PLUGINS[page][0] if page in PLUGINS else next((k for k,v in LINKS.items() if v==page),"Настройки")

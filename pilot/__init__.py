@@ -1,2 +1,2 @@
 """FunPay Pilot — development snapshot, not an update release."""
-__version__ = "0.7.0-dev.4"
+__version__ = "0.7.0-dev.5"

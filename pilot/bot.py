@@ -13,6 +13,10 @@ class Bot:
         self.connected=False
         self.dialogs={}
         self.settings_lock=asyncio.Lock()
+        self.refresh_lock=asyncio.Lock()
+        self.blocked_revision=None
+        self.last_attempt=0.0
+        self.last_attempt_revision=None
         self.locks={uid:asyncio.Lock() for uid in admins}
     async def delete(self,uid,mid):
         if not mid: return True
@@ -99,6 +103,10 @@ class Bot:
                 _,rows=ui.render(page,snap,connected=self.connected,configured=self.store.configured(),read_allowed=connection.allowed(),options=self.options(uid))
                 if text=="/start": self.pages[uid]="home"
                 elif text not in ui.values(rows): return
+                elif page=="home" and text==ui.REFRESH:
+                    note=await self.refresh_account(manual=True)
+                    await self.show(uid,note)
+                    return
                 elif text in {ui.BACK,ui.CANCEL}: self.pages[uid]=ui.PARENTS.get(page,"home")
                 elif await self.setting_action(uid,page,text,snap): return
                 elif text in ui.LINKS: self.pages[uid]=ui.LINKS[text]
@@ -176,7 +184,7 @@ class Bot:
             elif text==cfg.FACTORY:
                 await self.prompt(uid,"factory","Удалить Golden Key и все настройки? Аккаунт FunPay не изменится.")
             elif text==cfg.REMOVE:
-                await self.show(uid,"Полная деинсталляция будет доступна после создания установщика.")
+                await self.show(uid,"Полное удаление: sudo bash /opt/funpay-pilot-dev/current/src/uninstall.sh на VPS.")
             else: return False
             return True
         if page=="gold" and text==ui.DISCONNECT:
@@ -270,34 +278,52 @@ class Bot:
             else:
                 await asyncio.sleep(3)
 
-    async def monitor(self):
-        blocked_revision=None
-        while True:
+    async def refresh_account(self, manual=False):
+        if manual and self.refresh_lock.locked():
+            return "Обновление уже выполняется."
+        async with self.refresh_lock:
             revision,key,old=self.store.read()
-            if key and connection.allowed() and revision!=blocked_revision:
-                try:
-                    snap=await asyncio.to_thread(connection.fetch,key,include_events=True,chat_blocked=bool(old.get("_chat_blocked")))
-                    if snap["id"]!=old.get("id"):
-                        raise ValueError("Профиль изменился.")
-                    observed=cfg.events(old,snap)
-                    if isinstance(old.get("_orders"),dict) and isinstance(snap.get("_orders"),dict):
-                        combined={**old["_orders"],**snap["_orders"]}
-                        snap["_orders"]=dict(list(combined.items())[-1500:])
-                    async with self.settings_lock:
-                        if self.store.refresh(revision,snap,observed,self.admins): self.connected=True
-                except TemporaryError:
-                    if self.store.read()[0]==revision:
-                        if self.connected: self.store.enqueue([("system","FunPay временно недоступен.")],self.admins)
-                        self.connected=False
-                except (PermissionError,ValueError,PilotError) as exc:
-                    if self.store.read()[0]==revision:
-                        self.connected=False
-                        blocked_revision=revision
-                        kind="key" if isinstance(exc,AccessDenied) else "system"
-                        self.store.enqueue([(kind,"Подключение FunPay приостановлено. Проверьте Golden Key и доступ.")],self.admins)
-            elif not key or not connection.allowed():
+            if not key or not connection.allowed():
                 self.connected=False
+                return "Сначала подключите FunPay."
+            if revision==self.blocked_revision:
+                return "Доступ приостановлен. Проверьте Golden Key в настройках."
+            if self.last_attempt_revision==revision and time.monotonic()-self.last_attempt < 120:
+                return "Данные недавно проверены. Повторите позже."
+            self.last_attempt=time.monotonic()
+            self.last_attempt_revision=revision
+            try:
+                snap=await asyncio.to_thread(connection.fetch,key,include_events=True,chat_blocked=bool(old.get("_chat_blocked")))
+                if snap["id"]!=old.get("id"):
+                    raise ValueError("Профиль изменился.")
+                observed=cfg.events(old,snap)
+                if isinstance(old.get("_orders"),dict) and isinstance(snap.get("_orders"),dict):
+                    combined={**old["_orders"],**snap["_orders"]}
+                    snap["_orders"]=dict(list(combined.items())[-1500:])
+                async with self.settings_lock:
+                    if self.store.refresh(revision,snap,observed,self.admins):
+                        self.connected=True
+                        return ""
+                return "Подключение изменилось."
+            except TemporaryError:
+                if self.store.read()[0]==revision:
+                    if self.connected:
+                        self.store.enqueue([("system","FunPay временно недоступен.")],self.admins)
+                    self.connected=False
+                return "FunPay временно недоступен."
+            except (PermissionError,ValueError,PilotError) as exc:
+                if self.store.read()[0]==revision:
+                    self.connected=False
+                    self.blocked_revision=revision
+                    kind="key" if isinstance(exc,AccessDenied) else "system"
+                    self.store.enqueue([(kind,"Подключение FunPay приостановлено. Проверьте Golden Key и доступ.")],self.admins)
+                return "Не удалось обновить данные."
+
+    async def monitor(self):
+        while True:
+            await self.refresh_account()
             await asyncio.sleep(120)
+
     async def run(self):
         await self.api.verify()
         monitor=asyncio.create_task(self.monitor())
