@@ -226,7 +226,6 @@ def dashboard(s, live, connected, count):
         f"├ Доступно к выводу: {money(snap.get('available'), currency)}\n└ Валюта: {esc(currency or NODATA)}\n\n"
         f"<b>📦 Заказы{scope}</b>\n├ Активные: {counter('active')}\n├ Завершённые: {counter('completed')}\n"
         f"├ Отменённые: {counter('cancelled')}\n{unknown}└ Всего: {counter('total')}\n\n"
-        f"{sales_summary(snap)}"
         f"<b>🔌 Система</b>\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n└ Активные плагины: {count}\n"
         f"{SEP}\n🕒 Обновлено: {stamp}",
         [[MENU, SETTINGS]],
@@ -437,7 +436,7 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
     if page == "settings":
         return (
             f"<b>{SETTINGS}</b>\nУправление аккаунтом, оформлением и работой системы FunPay • Pilot.\n{SEP}\n"
-            f"├ FunPay: {status}\n├ VPS: 🟢 Активен\n├ Golden Key: {'🟢 Сохранён' if adapter.key_configured(s) else '⚪ Не добавлен'}\n├ Версия бота: {__version__}\n"
+            f"├ FunPay: {status}\n├ VPS: 🟢 Активен\n├ Версия бота: {__version__}\n"
             f"└ Спящий режим: {state(s.get('sleep', False))}\n{SEP}\nВыберите необходимый раздел в меню ниже.",
             [[nav(GOLD), nav(BRAND)], [nav(UPDATE), nav(NOTIFY)], [nav(SLEEP), nav(RESET)], *tail],
         )
@@ -449,11 +448,11 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
             ),
             "account": (
                 ACCOUNT,
-                "Управление плагинами аккаунта.\n\nВыберите нужную функцию, настройте её параметры и включите.",
+                "Добро пожаловать в раздел автоматизации аккаунта!\n\nЗдесь вы можете настроить продвижение лотов, ответы на отзывы, напоминания покупателям, взаимодействие с поддержкой FunPay и уведомления о готовности средств к выводу.",
             ),
             "sales": (
                 SALES,
-                "Управление товарами и заказами.\n\nСоздавайте склады, привязывайте лоты и проверяйте состояние выдачи.",
+                "Добро пожаловать в раздел автоматизации продаж!\n\nЗдесь вы можете управлять складами, привязывать товары к лотам и настраивать выдачу покупателям.",
             ),
         }[page]
         names = [(p, n) for p, (n, cat) in PLUGINS.items() if page == "plugins" or cat == page]
