@@ -1,0 +1,12 @@
+[Unit]
+Description=Install a newer FunPay Pilot application release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/funpay-pilot-update
+TimeoutStartSec=240
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
