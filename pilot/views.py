@@ -585,7 +585,11 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
             reason = "Разрешение на программное чтение не подтверждено. Ввод ключа недоступен."
         return (
             f"<b>{GOLD}</b>\n{SEP}\nFunPay: {status}\n{esc(reason, 240)}\n"
-            "Безопаснее вводить ключ на VPS. В чатах ботов нет сквозного шифрования.",
+            + (
+                "После нажатия кнопки дождитесь приглашения ввести ключ."
+                if adapter.chat_input_allowed()
+                else "Ввод в Telegram выключен."
+            ),
             rows + tail,
         )
     if page == "branding":

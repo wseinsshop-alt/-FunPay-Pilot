@@ -208,6 +208,28 @@ class UITests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.bot.pending)
             reader.assert_not_called()
 
+    async def test_key_deleted_before_check_and_failure_stops_input(self):
+        key = "synthetic" * 4
+
+        def profile():
+            self.assertIn((1, self.mid), self.api.deleted)
+            return {"id": 123, "username": "Fixture"}
+
+        with (
+            patch.dict(os.environ, {"PILOT_READ_ALLOWED": "1", "PILOT_KEY_CHAT": "1"}),
+            patch.object(adapter.FunPayClient, "profile", side_effect=profile) as check,
+        ):
+            await self.go("/start", v.SETTINGS, v.GOLD, v.ADD, key)
+            self.assertEqual(adapter.load_key(self.s), key)
+            await self.go(v.REPLACE)
+            self.api.failed_deletes = True
+            await self.go("x" * 32)
+            check.assert_called_once()
+            self.assertNotIn(1, self.bot.pending)
+            self.assertEqual(adapter.load_key(self.s), key)
+            self.assertIn("Удалите его вручную", self.api.sent[-1][1])
+            self.assertNotIn(key, str(self.api.sent))
+
     async def test_key_fsm_rejection_retry_disconnect(self):
         key = "offline" * 5
         with (

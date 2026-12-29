@@ -190,6 +190,10 @@ class Bot(Dialogs):
                         self.move(uid, "bindings")
                     await self.show(uid)
                     return
+                if prompt and prompt.kind == "gold_key" and not deleted:
+                    self.pending.pop(uid, None)
+                    await self.show(uid, "Ввод отменён. Ключ не проверялся и не сохранён.")
+                    return
                 if prompt:
                     await self.input(uid, prompt, t, document)
                     return
