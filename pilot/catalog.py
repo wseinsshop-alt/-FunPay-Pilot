@@ -113,6 +113,8 @@ def plugin_state(store, plugin):
 
         if not allowed(plugin):
             return "⏸ Отправка не разрешена в настройках VPS"
+        if store.get("external_paused", False):
+            return "⏸ Проверьте результат последнего запроса в FunPay"
         return "🟢 Включён · проверка заказов перед отправкой"
     if (
         plugin == "raise"
