@@ -38,3 +38,13 @@ class Core(unittest.TestCase):
         self.s.put_event('a','balance',{'amount_minor':50001,'currency':'RUB'});e.tick();self.s.put_event('b','balance',{'amount_minor':60000,'currency':'RUB'});e.tick();self.assertEqual(len(e.due(1)),1)
     def test_restart(self):
         self.s.set('payout_method','card');self.assertEqual(Store(self.s.path,self.s.key).get('payout_method'),'card')
+
+    def test_live_home(self):
+        self.s.set('funpay_live',{'connected':True,'checked_at':time.time(),
+            'snapshot':{'account':'Fixture','balance':'0 ₽','observed_at':'fixture'}})
+        text,_=render(self.s,'home')
+        self.assertIn('Fixture',text)
+        self.assertIn('0 ₽',text)
+        self.assertIn('FunPay: 🟢 Активен',text)
+        self.s.set('funpay_live',{'connected':False})
+        self.assertIn('FunPay: 🔴 Неактивен',render(self.s,'home')[0])
