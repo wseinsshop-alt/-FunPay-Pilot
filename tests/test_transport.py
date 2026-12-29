@@ -150,6 +150,10 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             ["primary", "success", "danger"],
         )
         self.assertNotIn("style", plain.kwargs["reply_markup"]["keyboard"][0][0])
+        self.tg.call = AsyncMock(return_value={"message_id": 12})
+        await self.tg.send(1, "Меню", [[("назад", "primary")]])
+        self.tg.call.assert_awaited_once()
+        self.assertNotIn("style", self.tg.call.call_args.kwargs["reply_markup"]["keyboard"][0][0])
         with self.assertRaises(ValueError):
             await self.tg.send(1, "🚀" * 2050, [])
 
