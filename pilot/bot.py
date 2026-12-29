@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from . import __version__
 from .store import PLUGINS, NOTICE
 from .workflows import Engine
-from .adapter import FunPayAdapter
+from .adapter import monitor
 from .telegram import TelegramError
 
 LOG=logging.getLogger('pilot')
@@ -22,22 +22,26 @@ def line(label,value): return f'{label}: {value}'
 def render(s, page):
     enabled=sum(s.enabled(p) for p in PLUGINS)
     tail=[[nav(BACK)]]
-    snapshot=s.get('snapshot',{})
+    live=s.get('funpay_live',{})
+    connected=bool(live.get('connected') and time.time()-live.get('checked_at',0)<300)
+    status='🟢 Активен' if connected else '🔴 Неактивен'
+    snapshot=live.get('snapshot',{}) if connected else s.get('snapshot',{})
+    offline='FunPay подключён для чтения. Действия на сайте выполняются вручную.' if connected else OFFLINE
     val=lambda k:snapshot.get(k,NODATA)
     if page=='home':
         total=val('total')
-        return (f'✈️ FunPay • Pilot\nДобро пожаловать в панель управления!\n\n👤 Аккаунт: {snapshot.get("account","(не подключён)")}\n⭐ Рейтинг: {val("rating")}\n{SEP}\n💳 Финансы (локальные сведения)\n├ Баланс: {val("balance")}\n├ Доступно к выводу: {val("available")}\n└ Валюта: {val("currency")}\n\n📦 Заказы\n├ Активные: {val("active")}\n├ Завершённые: {val("completed")}\n├ Отменённые: {val("cancelled")}\n└ Всего: {total}\n\n🔌 Система\n├ FunPay: 🔴 Неактивен\n├ VPS: 🟢 Активен\n└ Активные локальные плагины: {enabled}\n{SEP}\n🕒 Источник: {snapshot.get("observed_at",NODATA)}', [[MENU,SETTINGS]])
+        return (f'✈️ FunPay • Pilot\nДобро пожаловать в панель управления!\n\n👤 Аккаунт: {snapshot.get("account","(не подключён)")}\n⭐ Рейтинг: {val("rating")}\n{SEP}\n💳 Финансы (сведения профиля или локальные)\n├ Баланс: {val("balance")}\n├ Доступно к выводу: {val("available")}\n└ Валюта: {val("currency")}\n\n📦 Заказы\n├ Активные: {val("active")}\n├ Завершённые: {val("completed")}\n├ Отменённые: {val("cancelled")}\n└ Всего: {total}\n\n🔌 Система\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n└ Активные локальные плагины: {enabled}\n{SEP}\n🕒 Источник: {snapshot.get("observed_at",NODATA)}', [[MENU,SETTINGS]])
     if page=='settings':
-        return (f'⚙️ Настройки\n{SEP}\n├ FunPay: 🔴 Неактивен\n├ VPS: 🟢 Активен\n├ Версия бота: {__version__}\n└ Спящий режим: {state(s.get("sleep",False))}', [[nav(GOLD),nav('🎨 Оформление')],[nav('🔄 Обновление'),nav('🔔 Уведомления')],[nav(SLEEP),nav('🗑 Сброс')]]+tail)
+        return (f'⚙️ Настройки\n{SEP}\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n├ Версия бота: {__version__}\n└ Спящий режим: {state(s.get("sleep",False))}', [[nav(GOLD),nav('🎨 Оформление')],[nav('🔄 Обновление'),nav('🔔 Уведомления')],[nav(SLEEP),nav('🗑 Сброс')]]+tail)
     if page=='plugins':
-        return (f'🧩 Плагины\nДобро пожаловать в центр автоматизации!\n{SEP}\n├ Всего плагинов: 6\n├ Активных: {enabled}\n└ Неактивных: {6-enabled}\n{OFFLINE}',[[nav(ACCOUNT),nav(SALES)]]+tail)
+        return (f'🧩 Плагины\nДобро пожаловать в центр автоматизации!\n{SEP}\n├ Всего плагинов: 6\n├ Активных: {enabled}\n└ Неактивных: {6-enabled}\n{offline}',[[nav(ACCOUNT),nav(SALES)]]+tail)
     if page in ('account','sales'):
         names=[(p,n) for p,(n,c) in PLUGINS.items() if c==page]; n=sum(s.enabled(p) for p,_ in names)
-        text=(ACCOUNT if page=='account' else SALES)+f'\n{SEP}\n├ Всего: {len(names)}\n├ Активных: {n}\n└ Неактивных: {len(names)-n}\n{OFFLINE}'
+        text=(ACCOUNT if page=='account' else SALES)+f'\n{SEP}\n├ Всего: {len(names)}\n├ Активных: {n}\n└ Неактивных: {len(names)-n}\n{offline}'
         if page=='sales': text+=f'\n📦 Складов: {len(s.warehouses())}\nПривязок: {len(s.bindings())}\nВ наличии: {sum(w["available"] for w in s.warehouses())}'
         return text,[[(name,'success' if s.enabled(p) else 'danger')] for p,name in names]+tail
     if page in PLUGINS:
-        name=PLUGINS[page][0]; today,total=s.stats(page); text=f'{name}\n{SEP}\n├ Статус: {state(s.enabled(page))}\n├ Режим: локальные задачи\n├ Зафиксировано сегодня: {today}\n└ Всего: {total}\n{OFFLINE}'
+        name=PLUGINS[page][0]; today,total=s.stats(page); text=f'{name}\n{SEP}\n├ Статус: {state(s.enabled(page))}\n├ Режим: локальные задачи\n├ Зафиксировано сегодня: {today}\n└ Всего: {total}\n{offline}'
         rows=[[(OFF,'danger') if s.enabled(page) else (ON,'success')]]
         if page=='raise': rows+=[[nav('🕒 Интервал поднятия')]];text+=f'\nИнтервал напоминания: {s.get("raise_interval","не задан")} мин.'
         if page=='review': rows+=[[nav('📝 Настроить ответы')]]
@@ -61,9 +65,9 @@ def render(s, page):
     if page=='sleep':
         return SLEEP+'\n'+SEP+'\nСтатус: '+state(s.get('sleep',False))+'\nРасписание: '+str(s.get('sleep_schedule','не настроено'))+'\nЛокальные напоминания приостанавливаются; лоты не изменяются.',[[('☀️ Выключить сейчас','danger') if s.get('sleep',False) else ('🌙 Включить сейчас','success')],[nav('🕒 Расписание')]]+tail
     if page=='reset': return '🗑 Сброс\n'+SEP+'\nСброс статистики сохраняет настройки. Заводской сброс удаляет локальные данные. Полная отвязка выполняется только на VPS.',[[('📊 Сброс статистики','danger')],[('♻️ Заводской сброс','danger')],[('🚫 Полная отвязка','danger')]]+tail
-    if page=='gold': return GOLD+'\n'+SEP+'\n'+FunPayAdapter().status().reason+'\nНе отправляйте ключ или cookie в чат.',tail
+    if page=='gold': return GOLD+'\n'+SEP+'\n'+status+'\n'+str(live.get('reason','Ключ настраивается локально на VPS.'))+'\nНе отправляйте ключ или cookie в чат.',tail
     if page=='branding': return '🎨 Оформление\nНедоступно до подтверждённого подключения и прав на изображение.',[[nav(GOLD)]]+tail
-    if page=='update': return '🔄 Обновление\nТекущая версия: '+__version__+'\nОбновление выполняется на VPS по README. Версия GitHub не проверялась.',tail
+    if page=='update': return '🔄 Обновление\nТекущая версия: '+__version__+'\nЕдиная версия в main. Установка обновления на VPS: инструкция в README.',tail
     if page=='tickets':
         return '📋 Мои обращения\nЛокальные задачи (не отправленные обращения):\n'+ ('\n'.join(t['message'][:160] for t in s.tasks() if t['plugin']=='support') or 'Нет задач.')+'\nhttps://funpay.com/support/ticket',tail
     if page=='history': return '📋 История выводов\nПодтверждённые операции недоступны. Переводы бот не выполняет.',tail
@@ -162,6 +166,13 @@ class Bot:
         if webhook.get('url'):raise RuntimeError('Webhook уже настроен; не удалён')
         LOG.info('Telegram подключён: @%s',info.get('username',''))
         offset=self.s.get('telegram_offset',None)
+        watch=asyncio.create_task(monitor(self.s,self.api,self.admins,stop))
+        try:
+            await self._poll(stop,offset)
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch,return_exceptions=True)
+    async def _poll(self,stop,offset):
         while not stop.is_set():
             try:
                 self.engine.tick()
