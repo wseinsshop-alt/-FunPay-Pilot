@@ -1,40 +1,62 @@
 """Read-only account monitor, running inside the Telegram service."""
 import asyncio
 import os
+import re
 import time
 from datetime import datetime, timezone
 
+from cryptography.fernet import InvalidToken
 from .funpay import FunPayClient, EventPlugins, PilotError
 from .telegram import TelegramError
 
 
-async def monitor(store, api, admins, stop):
-    key = os.environ.get("PILOT_GOLDEN_KEY", "")
-    if not key:
-        store.set("funpay_live", {
-            "connected": False, "reason": "Ключ не настроен на VPS.",
-        })
-        return
+def save_key(store, key):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+        raise ValueError("Неверный формат ключа.")
+    store.set("funpay_key_cipher", store.cipher.encrypt(key.encode()).decode("ascii"))
+    store.set("funpay_live", {"connected": False, "reason": "Проверка нового ключа."})
+
+
+def load_key(store):
+    encrypted = store.get("funpay_key_cipher")
+    if encrypted is None:
+        return os.environ.get("PILOT_GOLDEN_KEY", "")
+    if encrypted == "":
+        return ""
     try:
-        client = FunPayClient(key, os.environ.get("PILOT_USER_AGENT", "FunPay-Pilot/1.0"))
-    except PilotError:
-        store.set("funpay_live", {"connected": False, "reason": "Неверные настройки ключа."})
-        return
-    del key
+        return store.cipher.decrypt(encrypted.encode("ascii")).decode("ascii")
+    except (InvalidToken, ValueError, UnicodeError, AttributeError):
+        raise PilotError("Не удалось прочитать ключ.") from None
+
+
+async def monitor(store, api, admins, stop, changed):
+    client = None
     plugins = EventPlugins()
-    def fetch():
-        profile = client.profile()
-        return profile, client.orders(), client.chats()
     while not stop.is_set():
+        changed.clear()
         try:
+            if client is None:
+                key = load_key(store)
+                if not key:
+                    store.set("funpay_live", {"connected": False, "reason": "Ключ не настроен."})
+                    await changed.wait()
+                    continue
+                client = FunPayClient(key, os.environ.get("PILOT_USER_AGENT", "FunPay-Pilot/1.0"))
+                del key
+            def fetch():
+                profile = client.profile()
+                return profile, client.orders(), client.chats()
             profile, orders, chats = await asyncio.to_thread(fetch)
+            if changed.is_set():
+                client = None
+                plugins = EventPlugins()
+                continue
             now = time.time()
             snap = {
                 "account": profile["username"],
                 "balance": profile["balance"] or "не отображается",
                 "observed_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
             }
-            # A trade page may be paginated; do not present its length as all-time totals.
             store.set("funpay_live", {
                 "connected": True, "checked_at": now, "snapshot": snap,
                 "reason": "Профиль, список заказов и чатов доступны для чтения.",
@@ -45,24 +67,25 @@ async def monitor(store, api, admins, stop):
                     "order_status": "🧩 События плагинов",
                     "unread_chat": "💬 Новое сообщение",
                 }[event["type"]]
-                if not store.get("notice:"+label, True):
+                if not store.get("notice:"+label, True) or store.get("sleep", False):
                     continue
-                if store.get("sleep", False):
-                    continue
-                message = label
-                if event["type"] == "order_status":
-                    message = "Изменился статус заказа. Проверьте его на сайте."
+                message = label if event["type"] != "order_status" else "Изменился статус заказа. Проверьте его на сайте."
                 for uid in admins:
                     try:
                         await api.send(uid, message)
                     except TelegramError:
                         pass
         except PilotError:
-            store.set("funpay_live", {
-                "connected": False, "reason": "Доступ не подтверждён или изменился формат ответа. Мониторинг остановлен.",
-            })
-            return
+            client = None
+            plugins = EventPlugins()
+            if changed.is_set():
+                continue
+            store.set("funpay_live", {"connected": False, "reason": "Доступ не подтверждён. Проверьте ключ и разрешение на доступ."})
+            await changed.wait()
+            continue
         try:
-            await asyncio.wait_for(stop.wait(), timeout=120)
+            await asyncio.wait_for(changed.wait(), timeout=120)
+            client = None
+            plugins = EventPlugins()
         except asyncio.TimeoutError:
             pass
