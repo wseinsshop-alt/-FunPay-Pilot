@@ -6,6 +6,8 @@ import getpass
 import http.cookiejar
 import json
 import os
+import re
+from decimal import Decimal, InvalidOperation
 import secrets
 import sys
 import time
@@ -103,6 +105,64 @@ def parse_account(html):
     }, str(data.get("csrf-token") or "")
 
 
+def parse_account_details(payload, expected_id):
+    """Parse only values explicitly supplied by the account response."""
+    try:
+        envelope = json.loads(payload)
+        data = envelope["data"]
+        if envelope.get("status") != "SUCCESS" or int(data["user_id"]) != expected_id:
+            return {}
+        if data.get("banned"):
+            return {}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    code = str(data.get("currency") or "").upper()
+    if code not in ("RUB", "USD", "EUR"):
+        return {}
+    result = {"currency": code}
+    try:
+        raw = data["balances"][code]["amount"]
+        if raw is not None and not isinstance(raw, bool):
+            amount = Decimal(str(raw))
+            if amount.is_finite() and amount >= 0:
+                result["balance"] = f"{amount:.2f} {code}"
+    except (KeyError, TypeError, InvalidOperation, ValueError):
+        pass
+    return result
+
+
+def parse_rating(html):
+    root = Document(html).root
+    for cls in ("rating-value", "rating-score", "rating-number"):
+        text = value(root, cls)
+        if re.fullmatch(r"[0-5](?:[.,]\d{1,2})?", text):
+            score = Decimal(text.replace(",", "."))
+            if score <= 5:
+                return str(score)
+    return ""
+
+
+def order_counts(orders):
+    result = {"active": 0, "completed": 0, "cancelled": 0, "unknown": 0}
+    seen = set()
+    for order in orders:
+        if order["id"] in seen:
+            continue
+        seen.add(order["id"])
+        status = order.get("status", "").casefold().strip()
+        if status in {"оплачен", "оплачено", "paid", "активен", "active", "оплачений"}:
+            group = "active"
+        elif status in {"закрыт", "закрыто", "closed", "completed", "завершён", "завершен", "выполнен", "закритий"}:
+            group = "completed"
+        elif status in {"возврат", "возврат средств", "refunded", "cancelled", "canceled", "отменён", "отменен", "отменено", "повернення"}:
+            group = "cancelled"
+        else:
+            group = "unknown"
+        result[group] += 1
+    result["total"] = len(seen)
+    return result
+
+
 def parse_orders(html):
     root = Document(html).root
     result = []
@@ -112,9 +172,14 @@ def parse_orders(html):
             continue
         desc = row.first(cls="order-desc")
         title = desc.first(tag="div") if desc else None
+        status = value(row, "tc-status")
+        if row.has("warning"):
+            status = "refunded"
+        elif row.has("info"):
+            status = "paid"
         result.append({
             "id": order_id, "title": title.text() if title else value(row, "order-desc"),
-            "buyer": value(row, "media-user-name"), "status": value(row, "tc-status"),
+            "buyer": value(row, "media-user-name"), "status": status,
             "price": value(row, "tc-price"),
         })
     return result
@@ -154,7 +219,7 @@ class FunPayClient:
         self.csrf = ""
 
     def _request(self, path, form=None):
-        if path not in ("/", "/orders/trade", "/runner/"):
+        if path not in ("/", "/orders/trade", "/runner/", "/api/account/get") and not re.fullmatch(r"/users/\d+/", path):
             raise PilotError("Неизвестный маршрут.")
         headers = {"User-Agent": self.agent, "Accept": "text/html,application/json"}
         data = None
@@ -179,6 +244,16 @@ class FunPayClient:
     def profile(self):
         self.account, self.csrf = parse_account(self._request("/"))
         return self.account
+
+    def details(self):
+        if self.account is None:
+            self.profile()
+        return parse_account_details(self._request("/api/account/get"), self.account["id"])
+
+    def rating(self):
+        if self.account is None:
+            self.profile()
+        return parse_rating(self._request(f"/users/{self.account['id']}/"))
 
     def orders(self):
         if self.account is None:
