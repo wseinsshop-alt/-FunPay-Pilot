@@ -41,8 +41,8 @@ step 3 "Офлайн-проверки"
 (cd "$release/src"; "$release/venv/bin/python" -m unittest discover -s tests -v)
 step 4 "Настройки и защищённое хранилище"
 if [[ ! -f "$BASE/bot.env" ]]; then
-    read -rp "Telegram ID (по умолчанию 373736551): " ADMINS </dev/tty
-    ADMINS=${ADMINS:-373736551}
+    ADMINS="${PILOT_INSTALL_ADMINS:-}"
+    if [[ -z "$ADMINS" ]]; then read -rp "Telegram ID: " ADMINS </dev/tty; fi
     [[ "$ADMINS" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "Некорректный ID."; exit 1; }
     read -rsp "Токен Telegram-бота: " TOKEN </dev/tty
     echo
@@ -108,18 +108,23 @@ ReadWritePaths=$BASE/data
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now "$UNIT"
-sleep 4
+if systemctl enable --now "$UNIT"; then sleep 4; fi
 if ! systemctl is-active --quiet "$UNIT"; then
     echo "Новая служба не подтвердила запуск."
     systemctl stop "$UNIT" || true
-    if [[ -n "$previous" && -d "$previous" ]]; then
-        ln -s "$previous" "$BASE/.rollback.$$"
-        mv -Tf "$BASE/.rollback.$$" "$BASE/current"
-        if [[ -f "$backup/unit" ]]; then cp -a "$backup/unit" /etc/systemd/system/"$UNIT"; fi
+    if [[ -f "$backup/unit" ]]; then
+        if [[ -n "$previous" && -d "$previous" ]]; then
+            ln -s "$previous" "$BASE/.rollback.$"
+            mv -Tf "$BASE/.rollback.$" "$BASE/current"
+        else
+            rm -f -- "$BASE/current"
+        fi
+        mv "$BASE/data" "$backup/failed-data"
+        cp -a "$backup/data" "$BASE/data"
+        cp -a "$backup/unit" /etc/systemd/system/"$UNIT"
         systemctl daemon-reload
         systemctl start "$UNIT" || true
-        echo "Предыдущий код возвращён; копия данных: $backup"
+        echo "Предыдущий код и данные возвращены; копия: $backup"
     else
         echo "Копия данных: $backup"
     fi
