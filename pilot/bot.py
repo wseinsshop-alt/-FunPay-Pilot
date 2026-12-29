@@ -83,6 +83,13 @@ class Bot(Dialogs):
         except TelegramError:
             return False
 
+    async def delete_quick(self, uid, mid):
+        """Non-secret cleanup must not hold menu navigation for a slow API request."""
+        try:
+            return await asyncio.wait_for(self.delete(uid, mid), timeout=2)
+        except TimeoutError:
+            return False
+
     async def show(self, uid, note=""):
         if uid not in self.admins:
             return
@@ -121,7 +128,7 @@ class Bot(Dialogs):
                 raise TelegramError("Telegram не вернул ID меню.")
             self.messages[uid] = msg["message_id"]
             if old and old != msg["message_id"]:
-                await self.delete(uid, old)
+                await self.delete_quick(uid, old)
         self.last_view[uid] = current
         self.generation[uid] = self.s.get("generation", 0)
         self.s.save_session(uid, self.messages[uid], page, self.last_input.get(uid, 0))
@@ -164,11 +171,15 @@ class Bot(Dialogs):
                 self.last_input[uid] = mid
             prompt = self.pending.get(uid)
             sensitive = prompt and prompt.kind in {"gold_key", "file"}
-            previous = self.last_view.get(uid)
-            control = t in {"/start", "/cancel", BACK, v.CANCEL} or (previous and t in buttons(previous[2]))
             deleted = True
-            if (prompt or control) and not (document and prompt and prompt.kind == "file"):
-                deleted = await self.delete(uid, mid)
+            cleanup = None
+            if sensitive:
+                if not (document and prompt.kind == "file"):
+                    # Never process a credential before its deletion is acknowledged.
+                    deleted = await self.delete(uid, mid)
+            elif mid:
+                # Ordinary input can be deleted in parallel with rendering the next screen.
+                cleanup = asyncio.create_task(self.delete_quick(uid, mid))
             try:
                 if t == "/start":
                     self.pending.pop(uid, None)
@@ -214,6 +225,8 @@ class Bot(Dialogs):
                 )
                 await self.show(uid, "⚠️ " + reason)
             finally:
+                if cleanup is not None:
+                    await cleanup
                 if document and prompt and prompt.kind == "file":
                     deleted = await self.delete(uid, mid)
                 if sensitive and mid and not deleted:
@@ -374,11 +387,13 @@ class Bot(Dialogs):
             return
         offset = self.s.get("telegram_offset")
         watch = asyncio.create_task(adapter.monitor(self.s, self.api, self.admins, stop, self.key_changed))
+        notifications = asyncio.create_task(self._notification_loop(stop))
         try:
-            await self._poll(stop, offset, watch)
+            await self._poll(stop, offset, watch, notifications)
         finally:
             watch.cancel()
-            await asyncio.gather(watch, return_exceptions=True)
+            notifications.cancel()
+            await asyncio.gather(watch, notifications, return_exceptions=True)
 
     def update_notice(self):
         report = updater.result()
@@ -391,10 +406,13 @@ class Bot(Dialogs):
             self.s.set("update_notice", report["id"])
 
     async def notify(self, stop):
+        generation = self.s.get("generation", 0)
         for uid in sorted(self.admins):
             for job in self.engine.due(uid)[:5]:
-                if stop.is_set():
+                if stop.is_set() or self.s.get("generation", 0) != generation:
                     return
+                if job["plugin"] == "support" and self.s.order_blocked(job["id"].removeprefix("support:")):
+                    continue
                 kind = notice_kind(job["plugin"])
                 enabled = self.s.notice(uid, kind)
                 if enabled:
@@ -405,20 +423,41 @@ class Bot(Dialogs):
                             self.engine.ack(uid, job["id"], sent=False)
                             break
                         raise
+                if self.s.get("generation", 0) != generation:
+                    return
                 self.engine.ack(uid, job["id"], sent=enabled)
 
-    async def _poll(self, stop, offset, watch=None):
+    async def _notification_loop(self, stop):
+        """Notifications and scheduled work cannot delay reception of menu buttons."""
+        delay = 2
+        while not stop.is_set():
+            try:
+                self.update_notice()
+                self.engine.tick()
+                await self.notify(stop)
+                delay = 2
+            except (TelegramError, ValueError, sqlite3.Error, OSError) as exc:
+                if isinstance(exc, TelegramError) and exc.code in (401, 409):
+                    raise InputError("Проверьте токен Telegram и второй экземпляр бота.") from None
+                LOG.warning("Временная ошибка отправки уведомлений. Подробности скрыты.")
+                delay = max(min(60, delay * 2), getattr(exc, "retry_after", 0))
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+
+    async def _poll(self, stop, offset, watch=None, notifications=None):
         delay = 1
         while not stop.is_set():
             if watch and watch.done():
                 raise RuntimeError("Остановился монитор аккаунта.")
+            if notifications and notifications.done():
+                notifications.result()
+                raise RuntimeError("Остановился планировщик уведомлений.")
             try:
                 for uid, prompt in list(self.pending.items()):
                     if not prompt.valid(uid, self.s):
                         await self.finish(uid, "Время ввода истекло или настройки изменились.", "home")
-                self.update_notice()
-                self.engine.tick()
-                await self.notify(stop)
                 params = {"timeout": 15, "allowed_updates": ["message"], "limit": 25}
                 if offset is not None:
                     params["offset"] = offset
