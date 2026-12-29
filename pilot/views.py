@@ -335,9 +335,9 @@ def list_page(s, page, index):
         closed = sum(r["status"] == "closed" for r in items)
         text += f"Открыто {opened} · закрыто {closed} · всего {opened + closed}\nЧерновики не отправлены.\n"
     if page == "stocks":
-        text += "Укажите название и загрузите TXT. Одна строка — один разрешённый код.\n"
+        text += "Создайте склад, указав название, и загрузите TXT-файл. Одна строка — один разрешённый код.\n"
     if page == "bindings":
-        text += "Свяжите ID своего лота с одним складом. Проверьте принадлежность вручную.\n"
+        text += "Выберите склад для своего лота. Перед сохранением проверьте ID лота.\n"
     text += (
         SEP
         + "\n"
@@ -367,7 +367,7 @@ def _update(target, check_error):
     if check_error:
         status = esc(check_error, 200)
     elif not target:
-        status = "Проверьте версию."
+        status = "Нажмите «Проверить версию», чтобы узнать, есть ли обновление."
     elif fresh:
         status = "Доступна новая версия."
     elif updater.version_tuple(target.version) < updater.version_tuple(__version__):
@@ -385,9 +385,9 @@ def _update(target, check_error):
     if updater.result():
         text += "\nСлужба: " + esc(updater.status(), 300)
     if not updater.installed():
-        text += "\nДля установки из меню нужен однократный запуск обновлённого install.sh на VPS."
+        text += "\nОбновление из Telegram пока не настроено на VPS."
     elif updater.busy():
-        text += "\nУже есть запрос на обслуживание."
+        text += "\nОбновление или обслуживание уже запрошено."
     elif fresh and not check_error:
         text += "\nУстановить последнюю версию FunPay • Pilot?"
         rows.append([yes(INSTALL)])
@@ -498,12 +498,12 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
         text = "<b>💳 Способы вывода</b>\n"
         rows = []
         if methods:
-            text += "Демо. Выберите локальное предпочтение. Доступность на сайте не проверяется.\n" + SEP
+            text += "Демонстрационный режим. Выберите предпочтительный способ вывода. Доступность на FunPay не проверяется.\n" + SEP
             for m in methods:
                 text += f"\n{m} — " + ("🟢 основной" if m == saved else "🔴 не выбран")
                 rows.append([yes(m) if m == saved else no(m)])
         else:
-            text += "Ни один способ не подтверждён для аккаунта. Реквизиты не принимаются."
+            text += "Доступные способы вывода пока не подтверждены. Не отправляйте платёжные реквизиты в чат."
             if saved:
                 text += "\nСохранённое предпочтение недоступно и не было заменено."
                 rows.append([no("🗑 Удалить способ")])
@@ -520,7 +520,7 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
         )
     if page == "history":
         return (
-            "<b>📋 История выводов</b>\n(нет данных)\nПодтверждённая история недоступна. Бот не выполняет переводы.",
+            "<b>📋 История выводов</b>\n(нет данных)\nИстория переводов пока недоступна. Бот не переводит средства.",
             tail,
         )
     if page == "notices":
@@ -582,26 +582,26 @@ def _render(s, page, uid, index, selected, target, check_error, retry):
             rows.append([no(DISCONNECT)])
         reason = live.get("reason", "Ключ не настроен." if not configured else "Проверка подключения.")
         if not adapter.permitted():
-            reason = "Разрешение на программное чтение не подтверждено. Ввод ключа недоступен."
+            reason = "Доступ к аккаунту не разрешён. Пока можно пользоваться локальными функциями бота."
         return (
             f"<b>{GOLD}</b>\n{SEP}\nFunPay: {status}\n{esc(reason, 240)}\n"
             + (
-                "После нажатия кнопки дождитесь приглашения ввести ключ."
+                "Нажмите кнопку ниже и отправьте ключ только после приглашения бота."
                 if adapter.chat_input_allowed()
-                else "Ввод в Telegram выключен."
+                else "Ввод ключа через Telegram отключён в настройках VPS."
             ),
             rows + tail,
         )
     if page == "branding":
         if not connected or not live.get("snapshot", {}).get("account"):
             return (
-                f"<b>{BRAND}</b>\n⚠️ Для применения оформления необходимо подключить аккаунт FunPay.",
+                f"<b>{BRAND}</b>\n⚠️ Для оформления с именем вашего аккаунта сначала подключите FunPay.",
                 [[nav(GOLD)], *tail],
             )
         return (
-            f"<b>{BRAND}</b>\nУстановить фирменное оформление FunPay • Pilot?\n{SEP}\n"
+            f"<b>{BRAND}</b>\nПрименить оформление FunPay • Pilot?\n{SEP}\n"
             f"Будут обновлены:\n├ Аватарка бота\n├ Название бота\n└ Описание бота\n{SEP}\n"
-            "Нажимая «Применить», вы подтверждаете права на использование названия и изображения.",
+            "Подтвердите права на название и изображение, затем нажмите «Применить».",
             [[yes(RETRY if retry else APPLY)], [no(CANCEL)]],
         )
     if page == "update":
