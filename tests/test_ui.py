@@ -204,9 +204,28 @@ class UITests(unittest.IsolatedAsyncioTestCase):
     async def test_gold_without_permission(self):
         with patch.object(adapter, "reader") as reader:
             text, _ = await self.go("/start", v.SETTINGS, v.GOLD, v.ADD)
-            self.assertIn("Не отправляйте ключ", text)
+            self.assertIn("Ввод ключа через Telegram отключён", text)
             self.assertFalse(self.bot.pending)
             reader.assert_not_called()
+
+    async def test_local_key_storage_without_network_permission(self):
+        key = "synthetic" * 4
+        with (
+            patch.dict(os.environ, {"PILOT_READ_ALLOWED": "0", "PILOT_KEY_CHAT": "1"}),
+            patch.object(adapter, "reader") as reader,
+        ):
+            text, _ = await self.go("/start", v.SETTINGS, v.GOLD, v.ADD, key)
+            self.assertIn("Ключ сохранён на VPS", text)
+            self.assertTrue(adapter.local_key_pending(self.s))
+            self.assertEqual(adapter.pending_key(self.s), key)
+            self.assertFalse(adapter.active(self.s.get("funpay_live")))
+            self.assertIsNone(self.s.get("account_id"))
+            self.assertIn(v.REPLACE, self.choices())
+            self.assertIn((1, self.mid), self.api.deleted)
+            self.assertNotIn(key, str(self.api.sent))
+            reader.assert_not_called()
+            await self.go(v.DISCONNECT, v.CONFIRM)
+            self.assertFalse(adapter.key_configured(self.s))
 
     async def test_key_deleted_before_check_and_failure_stops_input(self):
         key = "synthetic" * 4
