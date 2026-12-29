@@ -36,6 +36,17 @@ def values(rows):
     return {i if isinstance(i,str) else i[0] for row in rows for i in row}
 def show_value(value):
     return "(нет данных)" if value is None or value == "" else escape(str(value)[:100])
+def money_text(snap, field, fallback):
+    amounts = snap.get(field)
+    if isinstance(amounts, dict):
+        parts = [show_value(amounts[c]) + " " + symbol for c, symbol in
+                 (("RUB", "₽"), ("USD", "$"), ("EUR", "€"))
+                 if c in amounts and amounts[c] is not None and amounts[c] != ""]
+        if parts:
+            return ", ".join(parts)
+    return show_value(snap.get(fallback))
+
+
 def render(page, snap=None, *, connected=False, configured=False, read_allowed=False):
     snap = snap or {}
     tail = [[nav(BACK)]]
@@ -54,13 +65,13 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
                     score = f"{n:g}/5 · " + "★" * round(n) + "☆" * (5-round(n))
             except (TypeError, ValueError):
                 pass
-        money = show_value(snap.get("balance"))
+        money = money_text(snap, "balances", "balance")
         scope = " (загруженная страница)" if snap.get("scope") == "page" else ""
         return (
             f"<b>✈️ FunPay • Pilot</b>\nДобро пожаловать в панель управления!\n\n"
             f"👤 Аккаунт: {account}\n⭐ Рейтинг: {score}\n{SEP}\n"
             f"<b>💳 Финансы</b>\n├ Баланс: {money}\n"
-            f"├ Доступно к выводу: {show_value(snap.get('available'))}\n"
+            f"├ Доступно к выводу: {money_text(snap, 'available_balances', 'available')}\n"
             f"└ Валюта: {show_value(snap.get('currency'))}\n\n"
             f"<b>📦 Заказы{scope}</b>\n├ Активные: {show_value(snap.get('active'))}\n"
             f"├ Завершённые: {show_value(snap.get('completed'))}\n"
