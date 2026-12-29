@@ -359,7 +359,7 @@ def list_page(s, page, index):
     if page == "tickets":
         opened = sum(r["status"] == "open" for r in items)
         closed = sum(r["status"] == "closed" for r in items)
-        text += f"Открыто {opened} · закрыто {closed} · всего {opened + closed}\nОбращения предназначены для поддержки FunPay. Автоматическая отправка пока не подключена.\n"
+        text += f"Открыто {opened} · закрыто {closed} · всего {opened + closed}\nОбращения направляются в поддержку FunPay, если отправка разрешена на VPS. Неопределённые результаты проверяются вручную.\n"
     if page == "stocks":
         text += "Создайте склад, указав название, и загрузите TXT-файл. Одна строка — один разрешённый код.\n"
     if page == "bindings":
