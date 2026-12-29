@@ -23,7 +23,7 @@ class Bot:
     def options(self,uid):
         schedule=self.store.get("schedule")
         return {"schedule":schedule,"sleep":cfg.sleeping(schedule,self.store.get("sleep_override")),
-                "notices":{k:self.store.notice(uid,k) for k in cfg.NOTICES},
+                "notices":self.store.notice_preferences(uid),
                 "update":self.store.get("update"),"notice_count":self.store.notice_count()}
 
     async def show(self,uid,note=""):
@@ -73,8 +73,10 @@ class Bot:
                 try:
                     key=connection.normalize(text)
                     snap=await asyncio.to_thread(connection.fetch,key,include_events=True)
-                    if not self.store.connect(revision,key,snap):
-                        raise ValueError("Настройки изменились.")
+                    async with self.settings_lock:
+                        if not self.store.connect(revision,key,snap):
+                            raise ValueError("Настройки изменились.")
+                        self.connected=True
                 except (ValueError,PermissionError,PilotError) as exc:
                     from .funpay import AccessDenied
                     if isinstance(exc, TemporaryError):
@@ -86,7 +88,6 @@ class Bot:
                         reason = "Ключ или подключение не подтверждены."
                     await self.show(uid,reason+" Прежний ключ не изменён.")
                     return
-                self.connected=True
                 self.pending.pop(uid,None)
                 self.pages[uid]="home"
                 await self.show(uid,ui.connection_success(snap))
@@ -95,7 +96,7 @@ class Bot:
             try:
                 page=self.pages.get(uid,"home")
                 _,_,snap=self.store.read()
-                _,rows=ui.render(page,snap,connected=self.connected,configured=self.store.configured(),read_allowed=connection.allowed())
+                _,rows=ui.render(page,snap,connected=self.connected,configured=self.store.configured(),read_allowed=connection.allowed(),options=self.options(uid))
                 if text=="/start": self.pages[uid]="home"
                 elif text not in ui.values(rows): return
                 elif text in {ui.BACK,ui.CANCEL}: self.pages[uid]=ui.PARENTS.get(page,"home")
@@ -106,9 +107,6 @@ class Bot:
                         await self.show(uid,"Сначала настройте разрешённое подключение. Не отправляйте ключ.")
                         return
                     self.pending[uid]=(self.store.read()[0],time.monotonic()+120)
-                elif page=="gold" and text==ui.DISCONNECT:
-                    self.store.disconnect()
-                    self.connected=False
                 await self.show(uid)
             finally:
                 await cleanup
@@ -213,7 +211,12 @@ class Bot:
         elif text!=ui.CONFIRM:
             return
         if action=="factory":
-            await self.prompt(uid,"factory_word","<b>Последнее подтверждение</b>\nВведите СБРОС для удаления ключа и настроек.")
+            if self.store.read()[0]!=revision:
+                self.dialogs.pop(uid,None)
+                await self.show(uid,"Аккаунт изменился. Начните заново.")
+                return
+            self.dialogs[uid]=("factory_word",time.monotonic()+120,"<b>Последнее подтверждение</b>\nВведите СБРОС для удаления ключа и настроек.",revision)
+            await self.show(uid)
             return
         self.dialogs.pop(uid,None)
         note=""
@@ -273,10 +276,15 @@ class Bot:
             revision,key,old=self.store.read()
             if key and connection.allowed() and revision!=blocked_revision:
                 try:
-                    snap=await asyncio.to_thread(connection.fetch,key)
+                    snap=await asyncio.to_thread(connection.fetch,key,include_events=True,chat_blocked=bool(old.get("_chat_blocked")))
                     if snap["id"]!=old.get("id"):
                         raise ValueError("Профиль изменился.")
-                    if self.store.refresh(revision,snap,cfg.events(old,snap),self.admins): self.connected=True
+                    observed=cfg.events(old,snap)
+                    if isinstance(old.get("_orders"),dict) and isinstance(snap.get("_orders"),dict):
+                        combined={**old["_orders"],**snap["_orders"]}
+                        snap["_orders"]=dict(list(combined.items())[-1500:])
+                    async with self.settings_lock:
+                        if self.store.refresh(revision,snap,observed,self.admins): self.connected=True
                 except TemporaryError:
                     if self.store.read()[0]==revision:
                         if self.connected: self.store.enqueue([("system","FunPay временно недоступен.")],self.admins)

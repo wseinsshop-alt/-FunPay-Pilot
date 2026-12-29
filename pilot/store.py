@@ -73,6 +73,11 @@ class Store:
     def notice(self, uid, kind):
         return self.get("notice:"+kind, True, uid) is True
 
+    def notice_preferences(self, uid):
+        with sqlite3.connect(self.path) as c:
+            rows=c.execute("SELECT k,v FROM preferences WHERE owner=? AND k LIKE 'notice:%'",(uid,)).fetchall()
+        return {k.removeprefix("notice:"):json.loads(v) is True for k,v in rows}
+
     def set_notices(self, uid, kinds, value):
         with sqlite3.connect(self.path) as c:
             for kind in kinds:

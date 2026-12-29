@@ -63,3 +63,28 @@ class Branding(unittest.IsolatedAsyncioTestCase):
             self.assertIn("✅ Название",note)
             self.assertIn("⚠️ Аватарка",note)
             self.assertEqual(s.get("branding_original")["name"],"Old")
+
+
+    async def test_manual_sleep_and_notice_buttons_use_current_state(self):
+        from pilot.bot import Bot
+        with tempfile.TemporaryDirectory() as d:
+            s=Store(Path(d)/"db",Fernet.generate_key())
+            api=AsyncMock()
+            api.send.return_value={"message_id":123}
+            api.call.return_value=True
+            b=Bot(api,s,[1])
+            b.pages[1]="sleep"
+            def update(text):
+                return {"message":{"from":{"id":1},"chat":{"id":1,"type":"private"},"text":text,"message_id":99}}
+            await b.handle(update(cfg.SLEEP_ON))
+            await b.handle(update(ui.CONFIRM))
+            self.assertTrue(b.options(1)["sleep"])
+            await b.handle(update(cfg.SLEEP_OFF))
+            self.assertIn(1,b.dialogs)
+            await b.handle(update(ui.CONFIRM))
+            self.assertFalse(b.options(1)["sleep"])
+            b.pages[1]="notices"
+            await b.handle(update(cfg.ALL_OFF))
+            self.assertFalse(s.notice(1,"balance"))
+            await b.handle(update(cfg.NOTICES["balance"]))
+            self.assertTrue(s.notice(1,"balance"))

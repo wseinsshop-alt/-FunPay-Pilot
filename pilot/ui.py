@@ -165,8 +165,10 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         for kind, label in cfg.NOTICES.items():
             enabled = prefs.get(kind, True)
             state = "🟢" if enabled else "🔴"
-            if kind in cfg.UNAVAILABLE:
+            if kind in cfg.UNAVAILABLE or (kind=="message" and snap.get("_chat_blocked")):
                 state += " · недоступно"
+            elif kind=="available" and not snap.get("available_balances"):
+                state += " · нет данных"
             lines.append(label + " — " + state)
             buttons.append(yes(label) if enabled else no(label))
         rows = [buttons[i:i+2] for i in range(0,len(buttons),2)]

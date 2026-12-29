@@ -15,7 +15,7 @@ def normalize(key):
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}",key):
         raise ValueError("Неверный формат ключа.")
     return key
-def fetch(key, *, include_events=False):
+def fetch(key, *, include_events=False, chat_blocked=False):
     if not allowed():
         raise PermissionError("Чтение аккаунта не разрешено.")
     client=FunPayClient(normalize(key),"FunPay-Pilot")
@@ -31,11 +31,12 @@ def fetch(key, *, include_events=False):
                 for k in ("balance","available","currency","balances","available_balances"):
                     if result.get(k) is not None and result.get(k)!="":
                         snap[k]=result[k]
-            elif operation=="orders" and result:
-                snap.update(order_counts(result))
-                snap["scope"]="page"
-                snap["sales_stats"]=page_stats(result)
+            elif operation=="orders" and isinstance(result,list):
                 snap["_orders"] = {str(o["id"]): order_state(o) for o in result[:1000]}
+                if result:
+                    snap.update(order_counts(result))
+                    snap["scope"]="page"
+                    snap["sales_stats"]=page_stats(result)
         except (AccessDenied,TemporaryError):
             raise
         except PilotError:
@@ -53,7 +54,9 @@ def fetch(key, *, include_events=False):
             raise
         except PilotError:
             pass
-    if include_events:
+    if chat_blocked:
+        snap["_chat_blocked"] = True
+    elif include_events:
         try:
             chats = client.chats()
             if isinstance(chats, list):
@@ -61,13 +64,16 @@ def fetch(key, *, include_events=False):
                     str(c["id"]): {
                         "unread": bool(c.get("unread")),
                         "fingerprint": hashlib.sha256(
-                            (str(c.get("time", "")) + "\x00" + str(c.get("message", ""))).encode()
+                            str(c.get("message", "")).encode()
                         ).hexdigest(),
                     }
                     for c in chats[:500] if c.get("id")
                 }
-        except (AccessDenied, TemporaryError):
-            raise
-        except PilotError:
+        except AccessDenied as exc:
+            if getattr(exc,"status",None)!=403:
+                raise
+            # No retries for a refused optional read until a new connection.
+            snap["_chat_blocked"] = True
+        except (TemporaryError, PilotError):
             pass
     return snap

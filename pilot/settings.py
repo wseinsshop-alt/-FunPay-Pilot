@@ -122,7 +122,7 @@ def events(old, new):
     if isinstance(before, dict) and isinstance(after, dict):
         count = sum(1 for cid, item in after.items()
                     if item.get("unread") and
-                    (cid not in before or before[cid].get("fingerprint") != item.get("fingerprint")))
+                    (cid not in before or not before[cid].get("unread") or before[cid].get("fingerprint") != item.get("fingerprint")))
         if count:
             out.append(("message", f"Обнаружено новых непрочитанных сообщений / чатов: {count}"))
     if changed_amounts(old.get("balances"), new.get("balances")):
