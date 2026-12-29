@@ -190,6 +190,15 @@ def process_one(store, client, key, generation, now=None):
         return False
     plugin, task = job["plugin"], job["id"]
     order_id = task.split(":", 1)[1]
+    if plugin == "reminder":
+        template = store.get("reminder_template")
+        if not isinstance(template, str) or not template.strip() or len(template) > 1400:
+            return False
+        message = f"Заказ #{order_id}\n{template}"
+    else:
+        message = (f"Здравствуйте! Прошу проверить заказ #{order_id}. "
+                   "Товар отмечен как выданный. Если условия сделки выполнены, "
+                   "пожалуйста, подтвердите заказ. Спасибо!")
     status, node = read_order(client, order_id)
     if status != "paid":
         if status in {"closed", "refunded", "partially_refunded"}:
@@ -216,10 +225,10 @@ def process_one(store, client, key, generation, now=None):
         if store.get("generation", 0) != generation or not allowed(plugin):
             raise PilotError("Настройки изменились.")
         if plugin == "reminder":
-            send_reminder(client, node, job["message"])
+            send_reminder(client, node, message)
             ticket_id = None
         else:
-            ticket_id = send_ticket(client, key, order_id, job["message"])
+            ticket_id = send_ticket(client, key, order_id, message)
     except (PilotError, ValueError, OSError):
         with store.tx() as c:
             if store.get("account_id") == client.account["id"]:
