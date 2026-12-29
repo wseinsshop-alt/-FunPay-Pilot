@@ -4,12 +4,19 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID -eq 0 && $# -eq 0 ]] || { echo 'Запустите sudo bash install.sh'; exit 2; }
 cd -- "$(dirname -- "$0")"
 [[ -f pilot/__main__.py && -f deploy/funpay-pilot.service && -f deploy/install.py ]] || { echo 'Неполный исходный код'; exit 1; }
-printf '\033[1;35m  __|__  FunPay • Pilot\n---o0o---\033[0m\n'
+printf '\n'
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+    printf '\033[1;36m'
+fi
+printf '%s\n' '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' '         FUNPAY • PILOT' '         Установка / обновление' '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[0m'; fi
+printf '\n'
 echo 'Авторы исходных проектов и идей плагинов:'
 echo '  Auto Ticket — @kewanmov (MIT)'
 echo '  OrdersDashboard — yungspiderq (MIT)'
 echo '  Advanced Profile Stat — @sidor0912 (идея статистики, независимая реализация)'
 echo '  Полные лицензии: deploy/THIRD_PARTY_NOTICES.txt'
+printf '\n'
 echo '[1/6] Проверка ОС, ресурсов и служб'
 # shellcheck source=/dev/null
 . /etc/os-release
