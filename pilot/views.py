@@ -57,7 +57,7 @@ STATUS = {
     "cancelled": "отменено",
     "open": "открыто",
     "closed": "закрыто",
-    "draft": "ожидает действий администратора",
+    "draft": "подготовлено к отправке в FunPay",
 }
 
 PAGES = {
@@ -197,7 +197,7 @@ def sales_summary(snap):
         if group.get("unknown_prices"):
             amount_text += " (неполные данные)"
         lines.append(f"{label}: {' / '.join(periods)} · {amount_text}")
-    lines.append("Периоды: 24 ч / 7 дней / 30 дней. Суммы — по загруженной странице; — нет точных данных.")
+    lines.append("Возраст заказов: 24 ч / 7 дней / 30 дней. Суммы — по загруженной странице; — нет точных данных.")
     return "\n".join(lines) + "\n\n"
 
 
@@ -359,7 +359,7 @@ def list_page(s, page, index):
     if page == "tickets":
         opened = sum(r["status"] == "open" for r in items)
         closed = sum(r["status"] == "closed" for r in items)
-        text += f"Открыто {opened} · закрыто {closed} · всего {opened + closed}\nУведомления поступают администраторам. Номера обращений в поддержку отмечаются вручную.\n"
+        text += f"Открыто {opened} · закрыто {closed} · всего {opened + closed}\nОбращения предназначены для поддержки FunPay. Автоматическая отправка пока не подключена.\n"
     if page == "stocks":
         text += "Создайте склад, указав название, и загрузите TXT-файл. Одна строка — один разрешённый код.\n"
     if page == "bindings":
