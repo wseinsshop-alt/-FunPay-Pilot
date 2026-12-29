@@ -25,6 +25,7 @@ from .funpay import (
     order_counts,
 )
 from .profile_stats import page_summary
+from .external_orders import process_one
 
 
 def permitted():
@@ -301,6 +302,8 @@ async def monitor(store, api, admins, stop, changed):
                     continue
                 generation = store.get("generation", 0)
                 failures = 0
+                if not stop.is_set() and not changed.is_set():
+                    await asyncio.to_thread(process_one, store, client, load_key(store), generation)
         except TemporaryError:
             if generation != store.get("generation", 0):
                 continue
