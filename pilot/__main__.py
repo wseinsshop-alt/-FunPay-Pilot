@@ -119,9 +119,6 @@ def main():
             s.check()
             return 0
         if args.cmd == "key":
-            if not adapter.permitted():
-                print("Ввод закрыт. Разрешение на чтение аккаунта не подтверждено.", file=sys.stderr)
-                return 1
             if not sys.stdin.isatty() or not sys.stderr.isatty():
                 raise ValueError("Нужен локальный терминал.")
             generation = s.get("generation", 0)
@@ -129,8 +126,8 @@ def main():
             if not key:
                 print("Отменено. Ключ не изменён.")
                 return 0
-            adapter.replace_key(s, key, generation)
-            print("Подключение подтверждено. Ключ сохранён.")
+            snap = adapter.enter_key(s, key, generation)
+            print("Подключение подтверждено. Ключ сохранён." if snap else "Ключ сохранён локально. Сетевое подключение не выполнялось.")
             return 0
         if args.cmd == "disconnect":
             adapter.disconnect(s)
