@@ -21,6 +21,7 @@ SUPPORT = "https://support.funpay.com"
 ORDER_ID = re.compile(r"[A-Za-z0-9]{1,32}")
 PRIVATE_NODE = re.compile(r"users-(\d{1,20})-(\d{1,20})")
 LIMITS = {"reminder": 10, "support": 1}
+MIN_AGE = {"reminder": 3600, "support": 86400}
 
 
 def allowed(plugin):
@@ -175,7 +176,7 @@ def process_one(store, client, key, generation, now=None):
     day = datetime.fromtimestamp(now, MSK).strftime("%Y-%m-%d")
     with store.tx() as c:
         candidates = c.execute(
-            """SELECT t.id,t.plugin,t.message FROM tasks t JOIN order_state o
+            """SELECT t.id,t.plugin,t.message,o.updated AS delivered_at FROM tasks t JOIN order_state o
                ON o.order_id=substr(t.id,instr(t.id,':')+1)
                WHERE t.state='pending' AND t.due<=? AND o.status='delivered'
                AND t.plugin IN ('reminder','support')
@@ -183,6 +184,7 @@ def process_one(store, client, key, generation, now=None):
                ORDER BY t.due,t.id LIMIT 30""", (now,),
         ).fetchall()
         job = next((dict(j) for j in candidates if allowed(j["plugin"]) and store.enabled(j["plugin"])
+                    and now - j["delivered_at"] >= MIN_AGE[j["plugin"]]
                     and store.get("external_limit:" + j["plugin"] + ":" + day, 0) < LIMITS[j["plugin"]]), None)
     if not job:
         return False
@@ -193,7 +195,11 @@ def process_one(store, client, key, generation, now=None):
         if status in {"closed", "refunded", "partially_refunded"}:
             with store.tx() as c:
                 if store.get("generation", 0) == generation:
-                    c.execute("UPDATE tasks SET state='cancelled' WHERE id=? AND state='pending'", (task,))
+                    c.execute("UPDATE tasks SET state='cancelled' WHERE id IN (?,?) AND state='pending'",
+                              ("reminder:" + order_id, "support:" + order_id))
+                    if status in {"closed", "refunded"}:
+                        store.put_event("external-terminal:" + order_id + ":" + status,
+                                        "confirmed" if status == "closed" else "cancelled", {"order_id": order_id})
         return False
     with store.tx() as c:
         if (store.get("generation", 0) != generation or store.get("sleep", False)
