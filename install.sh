@@ -4,13 +4,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ $EUID -eq 0 && $# -eq 0 ]] || { echo 'Запустите sudo bash install.sh'; exit 2; }
 cd -- "$(dirname -- "$0")"
 [[ -f pilot/__main__.py && -f deploy/funpay-pilot.service && -f deploy/install.py ]] || { echo 'Неполный исходный код'; exit 1; }
-printf '\n'
-if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
-    printf '\033[1;36m'
-fi
-printf '%s\n' '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' '         FUNPAY • PILOT' '         Установка / обновление' '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
-if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[0m'; fi
-printf '\n'
+printf '\033[1;35m  __|__  FunPay • Pilot\n---o0o---\033[0m\n'
 echo 'Авторы исходных проектов и идей плагинов:'
 echo '  Auto Ticket — @kewanmov (MIT)'
 echo '  OrdersDashboard — yungspiderq (MIT)'
