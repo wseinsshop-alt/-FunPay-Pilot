@@ -494,7 +494,7 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         await self.bot.notify(asyncio.Event())
         self.assertEqual([msg[0] for msg in self.api.sent], [2])
 
-    async def test_support_notice_to_admins_only_once_and_no_buyer_draft(self):
+    async def test_external_tasks_not_misrouted_to_telegram_admins(self):
         for plugin in ("support", "reminder"):
             self.s.toggle(plugin)
             self.s.set(plugin + "_interval", 1)
@@ -505,8 +505,8 @@ class UITests(unittest.IsolatedAsyncioTestCase):
             await self.bot.notify(asyncio.Event())
             await self.bot.notify(asyncio.Event())
         alerts = [msg for msg in self.api.sent if "#LOCAL1" in msg[1]]
-        self.assertEqual([msg[0] for msg in alerts], [1, 2])
-        self.assertTrue(all("Требуется внимание администратора" in msg[1] for msg in alerts))
+        self.assertEqual(alerts, [])
+        self.assertEqual(len([t for t in self.s.tasks() if t["id"] == "support:LOCAL1"]), 1)
         self.assertFalse(any("Подтвердите получение" in msg[1] for msg in self.api.sent))
 
     async def test_menu_is_rendered_while_button_deletion_is_pending(self):
