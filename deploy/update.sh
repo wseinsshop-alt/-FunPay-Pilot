@@ -49,16 +49,15 @@ chmod 0755 "$release"
 (cd "$release" && runuser -u funpay-pilot -- env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q)
 if [[ -f "$state/pilot.sqlite3" ]]; then
   # The service user controls its database; run SQLite against it without root rights.
-  tempbackup="$(mktemp "$base/.backup.XXXXXXXX")"
-  chown funpay-pilot:funpay-pilot "$tempbackup"
-  runuser -u funpay-pilot -- python3 - "$state/pilot.sqlite3" "$tempbackup" <<'PY'
-import sqlite3,sys
-with sqlite3.connect(sys.argv[1]) as source, sqlite3.connect(sys.argv[2]) as dest:
+  runuser -u funpay-pilot -- python3 - "$state/pilot.sqlite3" <<'PY'
+import os,sqlite3,sys,tempfile
+from pathlib import Path
+src=Path(sys.argv[1])
+fd,path=tempfile.mkstemp(prefix="auto-backup-",suffix=".sqlite3",dir=src.parent)
+os.close(fd)
+with sqlite3.connect(src) as source, sqlite3.connect(path) as dest:
     source.backup(dest)
 PY
-  chown root:root "$tempbackup"
-  chmod 0600 "$tempbackup"
-  mv -- "$tempbackup" "/var/backups/funpay-pilot/auto-$(date +%s).sqlite3"
 fi
 ln -sfn "$release" "$base/current"
 if ! systemctl restart funpay-pilot.service || ! (sleep 5; systemctl is-active --quiet funpay-pilot.service); then
