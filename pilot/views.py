@@ -271,6 +271,7 @@ def plugin_page(s, page):
             waiting = c.execute("""SELECT count(*) FROM tasks t WHERE plugin='reminder' AND state='pending'
                             AND NOT EXISTS(SELECT 1 FROM notices WHERE task=t.id)""").fetchone()[0]
         text += f"├ Интервал: {str(interval) + ' мин.' if interval else '(не настроен)'}\n├ Ожидают отправки покупателю: {waiting}\n"
+        text += "├ Минимум после выдачи: 1 ч. · до 10 попыток в сутки\n"
         rows.extend([[nav("🕒 Настроить интервал")], [nav("📝 Шаблон напоминания")]])
     elif page == "support":
         interval = s.get("support_interval")
@@ -279,6 +280,7 @@ def plugin_page(s, page):
         closed = sum(r["status"] == "closed" for r in tickets)
         text += (
             f"├ Время ожидания: {str(interval) + ' мин.' if interval else '(не настроено)'}\n"
+            "├ Минимум после выдачи: 24 ч. · 1 попытка в сутки\n"
             f"├ Открытые обращения: {opened}\n├ Закрытые обращения: {closed}\n├ Всего обращений: {opened + closed}\n"
         )
         rows.extend([[nav("🕒 Время ожидания")], [nav("📋 Мои обращения")]])
