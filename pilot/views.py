@@ -176,6 +176,31 @@ def money(value, currency):
     return esc(f"{amount} {'₽' if code == 'RUB' else code}".strip())
 
 
+def sales_summary(snap):
+    summary = snap.get("sales_summary")
+    if not isinstance(summary, dict) or not all(k in summary for k in ("completed", "cancelled")):
+        return ""
+    lines = ["<b>📈 Статистика продаж · загруженная страница</b>"]
+    for key, label in (("completed", "Продажи"), ("cancelled", "Возвраты / отмены")):
+        group = summary[key]
+        if not isinstance(group, dict):
+            return ""
+        periods = []
+        for field in ("day", "week", "month"):
+            p = group.get(field, {})
+            if p.get("uncertain", 1) == 0 and type(p.get("count")) is int:
+                periods.append(str(p["count"]))
+            else:
+                periods.append("—")
+        amounts = group.get("amounts", {})
+        amount_text = ", ".join(money(v, k) for k, v in sorted(amounts.items())) if amounts else NODATA
+        if group.get("unknown_prices"):
+            amount_text += " (неполные данные)"
+        lines.append(f"{label}: {' / '.join(periods)} · {amount_text}")
+    lines.append("Периоды: 24 ч / 7 дней / 30 дней. Суммы — по загруженной странице; — нет точных данных.")
+    return "\n".join(lines) + "\n\n"
+
+
 def dashboard(s, live, connected, count):
     snap = live.get("snapshot") or s.get("snapshot", {})
     account = snap.get("account") or "(не подключён)"
@@ -201,6 +226,7 @@ def dashboard(s, live, connected, count):
         f"├ Доступно к выводу: {money(snap.get('available'), currency)}\n└ Валюта: {esc(currency or NODATA)}\n\n"
         f"<b>📦 Заказы{scope}</b>\n├ Активные: {counter('active')}\n├ Завершённые: {counter('completed')}\n"
         f"├ Отменённые: {counter('cancelled')}\n{unknown}└ Всего: {counter('total')}\n\n"
+        f"{sales_summary(snap)}"
         f"<b>🔌 Система</b>\n├ FunPay: {status}\n├ VPS: 🟢 Активен\n└ Активные плагины: {count}\n"
         f"{SEP}\n🕒 Обновлено: {stamp}",
         [[MENU, SETTINGS]],
