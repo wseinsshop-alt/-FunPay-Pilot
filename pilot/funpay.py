@@ -117,6 +117,7 @@ def parse_account_details(payload, expected_id):
     except (ValueError, KeyError, TypeError, AttributeError):
         return {}
     code = str(data.get("currency") or "").upper()
+    code = {"₽": "RUB", "$": "USD", "€": "EUR"}.get(code, code)
     if code not in ("RUB", "USD", "EUR"):
         return {}
     result = {"currency": code}
@@ -258,7 +259,13 @@ class FunPayClient:
     def orders(self):
         if self.account is None:
             self.profile()
-        return parse_orders(self._request("/orders/trade"))
+        html = self._request("/orders/trade")
+        orders = parse_orders(html)
+        if not orders:
+            current, _ = parse_account(html)
+            if current["id"] != self.account["id"]:
+                raise PilotError("Не удалось подтвердить страницу заказов.")
+        return orders
 
     def chats(self):
         if self.account is None:
