@@ -1,10 +1,10 @@
 """Read the authenticated seller's profile. Optional sources fail independently."""
 
-import hashlib
 import os
 import re
 import time
 
+from . import feed
 from .funpay import (
     AccessDenied,
     FunPayClient,
@@ -16,7 +16,7 @@ from .funpay import (
     order_counts,
 )
 from .inventory import valid_order
-from .orders import read_orders
+from .orders import check_order_header, read_orders
 from .permissions import permitted
 from .profile_stats import page_stats
 from .settings import order_state
@@ -35,7 +35,9 @@ def normalize(key):
     return key
 
 
-def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=None, client=None):
+def fetch(
+    key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=None, client=None, previous=None
+):
     if not allowed():
         raise PermissionError("Чтение аккаунта не разрешено.")
     client = client or FunPayClient(normalize(key), "FunPay-Pilot")
@@ -43,6 +45,9 @@ def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=N
     if type(profile.get("id")) is not int or profile["id"] <= 0 or not profile.get("username"):
         raise PilotError("Профиль не подтверждён.")
     snap = {"id": profile["id"], "account": profile["username"], "observed_at": int(time.time())}
+    previous = previous if previous and previous.get("id") == snap["id"] else {}
+    if type(getattr(client, "is_seller", None)) is bool:
+        snap["_seller"] = client.is_seller
     if profile.get("balance") not in (None, ""):
         snap["balance"] = profile["balance"]
     disabled = set(blocked)
@@ -81,27 +86,96 @@ def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=N
         ):
             if details.get(k) is not None and details[k] != "":
                 snap[k] = details[k]
+    if include_events:
+        feed.collect(
+            client,
+            snap,
+            previous,
+            read,
+            disabled,
+            chats=os.getenv("PILOT_CHAT_READ_ALLOWED", "1") == "1",
+            events=os.getenv("PILOT_EVENTS_ALLOWED", "1") == "1",
+        )
     result = read("orders", client.orders)
-    if isinstance(result, list) and (result or getattr(client, "orders_confirmed", False) is True):
-        # Deduplicate before computing money or deciding which order gets an action.
-        dedup = {}
+    known = isinstance(result, list) and (bool(result) or getattr(client, "orders_confirmed", False) is True)
+    dedup = {}
+    if known:
         for row in result:
             if valid_order(row.get("id")):
                 dedup.setdefault(row["id"], row)
-        rows = list(dedup.values())[:1000]
-        if include_events and rows and os.getenv("PILOT_ORDER_DETAILS_ALLOWED", "1") == "1":
-            facts = read("order_details", lambda: read_orders(client, list(dedup)[:100]))
-            if isinstance(facts, dict):
-                snap["_facts"] = {oid: order.facts() for oid, order in facts.items()}
-                for oid, order in facts.items():
-                    item = dedup[oid]
-                    item["status"] = order.state
+    rows = list(dedup.values())[:1000]
+    changes = snap.get("_changes", {})
+    pending = dict(previous.get("_pending_details", {}))
+    for oid in changes:
+        pending.setdefault(oid, 0)
+    # Reserve room for earlier reads on a busy account. One API batch per cycle.
+    ids = list(dict.fromkeys([*list(pending)[:50], *changes, *pending, *dedup]))[:100]
+    states = {}
+    if include_events and ids and os.getenv("PILOT_ORDER_DETAILS_ALLOWED", "1") == "1":
+        facts = read("order_details", lambda: read_orders(client, ids))
+        for oid in ids:
+            if oid not in pending:
+                continue
+            attempt = pending.pop(oid)
+            if facts and oid in facts:
+                continue
+            if attempt < 4:
+                pending[oid] = attempt + 1
+            else:
+                snap["_details_gap"] = True
+        if pending:
+            if len(pending) > 1000:
+                snap["_details_gap"] = True
+            snap["_pending_details"] = dict(list(pending.items())[:1000])
+        if isinstance(facts, dict):
+            # At most one extra order page per poll. A refused endpoint is left alone.
+            candidates = sorted(oid for oid, order in facts.items() if order.check_header)
+            if candidates and not {"orders", "order_page"}.intersection(disabled):
+                last = previous.get("_header_cursor", "")
+                oid = next((oid for oid in candidates if oid > last), candidates[0])
+                snap["_header_cursor"] = oid
+                verified = read("order_page", lambda: check_order_header(client, facts[oid]))
+                if verified is not None:
+                    facts[oid] = verified
+            snap["_facts"] = {oid: order.facts() for oid, order in facts.items()}
+            for oid, order in facts.items():
+                if order.state == "unknown":
+                    continue
+                states[oid] = order.state
+                if oid in dedup:
+                    page_state = order_state(dedup[oid])
+                    if page_state == "disputed" or (
+                        page_state in {"completed", "cancelled", "partial"} and order.state == "active"
+                    ):
+                        states[oid] = page_state
+                        if page_state == "disputed":
+                            snap["_facts"][oid]["disputed"] = True
+                    else:
+                        dedup[oid]["status"] = order.state
                     if order.created_at is not None:
-                        item["created_at"] = order.created_at
-        snap["_orders"] = {o["id"]: order_state(o) for o in rows}
+                        dedup[oid]["created_at"] = order.created_at
+    if known:
+        states.update({o["id"]: order_state(o) for o in rows})
+    for oid, sequence in changes.items():
+        # A feed signal can arrive between two reads. Never arm a reopened or disputed order.
+        if sequence[-1] in {"disputed", "reopened", "partial", "cancelled", "completed"} and (
+            states.get(oid) not in {"cancelled", "disputed", "partial"}
+        ):
+            states[oid] = sequence[-1]
+        elif not states.get(oid) or states[oid] == "unknown":
+            states[oid] = sequence[-1]
+        if oid in dedup:
+            dedup[oid]["status"] = states[oid]
+        if states[oid] == "disputed" and oid in snap.get("_facts", {}):
+            snap["_facts"][oid]["disputed"] = True
+    if known:
         snap.update(order_counts(rows))
         snap["scope"] = "page" if client.more_sales is not False or len(rows) < len(result) else "sales"
         snap["sales_stats"] = page_stats(rows, now=snap["observed_at"])
+    if known or states or snap.get("_feed_ready"):
+        snap["_orders"] = states
+        if not known:
+            snap["_feed_only"] = True
     lot_id = str(lot_id or os.environ.get("PILOT_BALANCE_LOT_ID", "")).strip()
     if re.fullmatch(r"[1-9][0-9]{0,18}", lot_id):
         balance = read("balance_lot", lambda: client.lot_balance(lot_id))
@@ -119,19 +193,10 @@ def fetch(key, *, include_events=False, chat_blocked=False, blocked=(), lot_id=N
             snap["rating"] = rating
         if isinstance(getattr(client, "listed", None), dict):
             snap["_lots"] = client.listed
-    if include_events and os.getenv("PILOT_CHAT_READ_ALLOWED", "1") == "1":
-        chats = read("chats", client.chats)
-        if isinstance(chats, list):
-            snap["_chats"] = {
-                str(c["id"]): {
-                    "unread": bool(c.get("unread")),
-                    "fingerprint": hashlib.sha256(
-                        str(c.get("last_id") or c.get("message", "")).encode()
-                    ).hexdigest(),
-                }
-                for c in chats[:500]
-                if c.get("id")
-            }
+        if type(getattr(client, "online", None)) is bool:
+            snap["_online"] = client.online
+        if type(getattr(client, "review_count", None)) is int:
+            snap.setdefault("review_count", client.review_count)
     if disabled:
         snap["_blocked_sources"] = sorted(disabled)
         if "chats" in disabled:

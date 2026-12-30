@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 
 from pilot import lots, market, plugins
 from pilot.errors import InputError
-from pilot.funpay import PilotError
+from pilot.funpay import PilotError, RateLimited
 from pilot.inventory import codes
 from pilot.orders import parse_order
 from pilot.permissions import FLAGS
@@ -217,6 +217,14 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(self.s.warehouses()[0]["available"], 1)
         self.assertFalse(self.perform()[0])
 
+    def test_chat_read_restriction_stops_message_plugins(self):
+        self.fresh(order())
+        with patch.dict(os.environ, {"PILOT_CHAT_READ_ALLOWED": "0"}):
+            self.assertFalse(self.engine().allowed("delivery"))
+            self.assertFalse(self.perform()[0])
+            self.assertIn("Чтение чата", plugins.pause_reason(self.s, "delivery", self.s.snapshot()[2], True))
+        self.assertEqual(self.s.warehouses()[0]["available"], 2)
+
     def test_deny_unsafe_orders(self):
         self.fresh(order())
         for change in (
@@ -358,6 +366,39 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(self.s.claim()[1], "available")
         self.assertEqual(self.s.claim()[1], "available")
         self.assertIsNone(self.s.claim())
+
+    def test_review_receipt_must_be_the_sellers_exact_reply(self):
+        plugins.configure(self.s, "review:5", "Спасибо!")
+        self.enable("review")
+        self.engine()
+        original = order(status="closed", review={"rating": 5, "hidden": False, "reply": None})
+        self.client._request.return_value = json.dumps({"content": "<p>Спасибо!</p>"})
+        other = replace(original, replied=True, reply_text="Другой ответ")
+        with patch("pilot.market.read_one", return_value=other) as read:
+            with self.assertRaises(PilotError):
+                market.reply(self.client, original, "Спасибо!")
+            read.return_value = replace(other, reply_text="Спасибо!")
+            self.assertEqual(market.reply(self.client, original, "Спасибо!"), "A")
+            self.assertNotIn("Спасибо!", str(read.return_value))
+            self.assertNotIn("Спасибо!", str(read.return_value.facts()))
+
+    def test_sales_flags_and_quantity(self):
+        for value in (0, False, {"status": "closed"}):
+            self.assertTrue(order(disputed=value).safe_paid)
+        for value in (None, "unknown", {"status": "pending"}, -1, True):
+            self.assertFalse(order(disputed=value).safe_paid)
+        for value, expected in (("2.00", 2), ("3.5", None), ("00", None), ("-1", None)):
+            self.assertEqual(order(type_data={"amount": value}).qty, expected)
+
+    def test_runner_flood_response_pauses_without_retry(self):
+        self.engine()
+        self.client._request.return_value = json.dumps(
+            {"response": {"error": "Нельзя отправлять сообщения слишком часто.", "retry_after": 600}}
+        )
+        with self.assertRaises(RateLimited) as error:
+            market.send_message(self.client, order(), "delivery", "unit", 11)
+        self.assertEqual(error.exception.retry_after, 600)
+        self.client._request.assert_called_once()
 
     def test_only_new_outbound_receipt_counts(self):
         self.engine()

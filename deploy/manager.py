@@ -82,11 +82,19 @@ def step(i):
 
 
 def complete(release_version, *, preview=False):
-    status = " · пример завершения" if preview else " запущен"
-    print("\n  " + style("✓  FunPay Pilot " + release_version + status, "1;92"))
-    print("     Откройте " + style("/start", "1;96") + " в Telegram.")
-    print("     Подключение  →  Настройки / Golden Key")
-    print("     Автоматизация  →  Плагины / Аккаунт или Продажи\n")
+    if preview:
+        print("\n  " + style("Версия " + release_version + "  ·  Предпросмотр завершён", "1;96"))
+    else:
+        print("\n  " + style("✓  Служба запущена  ·  Версия " + release_version, "1;92"))
+        print("     Telegram подтвердил подключение.")
+        print("     Отправьте " + style("/start", "1;96") + " в личном чате с ботом.")
+        print("     Настройки  →  Golden Key  →  Добавить ключ")
+        print("     Плагины    →  Аккаунт или Продажи")
+    print()
+    print("  " + style("MIT", "1;95") + "  ·  Kewanmov (Auto Ticket)")
+    print("       ·  yungspiderq (OrdersDashboard)")
+    print("       ·  funpayhub и Qvvonk (FunPayBotEngine)\n       ·  Qvvonk (FunPayParsers)")
+    print("  Advanced Profile Stat  ·  @sidor0912, ориентир по статистике\n")
 
 
 def verified_tests(output):
@@ -187,7 +195,7 @@ def installation_config(path, enable_plugins=False):
             "PILOT_TOKEN": token.strip(),
         }
         validate_config(values)
-    print("     Все 7 плагинов доступны. Переключатели находятся в Telegram.")
+    print("     Доступ к настройкам семи плагинов разрешён. Переключатели находятся в Telegram.")
     values.update(dict.fromkeys(FEATURES, "1"))
     return values
 
@@ -577,9 +585,6 @@ class Manager:
         complete(version(release / "src"))
         if (backup / "data").exists():
             print(f"     Копия данных  {backup}")
-        print("     MIT  ·  Kewanmov (Auto Ticket)  ·  yungspiderq (OrdersDashboard)")
-        print("     MIT  ·  funpayhub и Qvvonk (FunPayBotEngine)")
-        print("     Advanced Profile Stat  ·  @sidor0912, функциональный ориентир")
         print(f"     Уведомления об авторстве  {self.current}/src/docs/THIRD_PARTY_NOTICES.txt\n")
 
     def checkout(self, src, job):

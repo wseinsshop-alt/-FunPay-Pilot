@@ -6,9 +6,11 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .funpay import Document, PilotError, parse_account
+from .funpay import LOCAL_LINK, Document, PilotError, parse_account
 from .inventory import valid_lot
 from .market import require, result
+
+SHOWCASE = "showcase"
 
 
 def profile_lots(html, account):
@@ -19,7 +21,7 @@ def profile_lots(html, account):
         title = group.first(cls="offer-list-title") or group.first(cls="offer-list-title-container")
         link = title.first(tag="a") if title else None
         section = re.fullmatch(
-            r"(?:https://funpay\.com)?/lots/([1-9]\d{0,12})/", link.attrs.get("href", "") if link else ""
+            LOCAL_LINK + r"/lots/([1-9]\d{0,12})/", link.attrs.get("href", "") if link else ""
         )
         if not section:
             continue
@@ -27,13 +29,11 @@ def profile_lots(html, account):
         # link in this group can replace it. A conflicting owner always wins.
         trade = f"/lots/{section[1]}/trade"
         managed = any(
-            link.attrs.get("href") in {trade, "https://funpay.com" + trade}
+            re.fullmatch(LOCAL_LINK + trade, link.attrs.get("href", ""))
             for link in group.find(cls="btn-plus", tag="a")
         )
         for row in group.find(cls="tc-item", tag="a"):
-            lot = re.fullmatch(
-                r"(?:https://funpay\.com)?/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", "")
-            )
+            lot = re.fullmatch(LOCAL_LINK + r"/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", ""))
             owner = row.attrs.get("data-user")
             if not lot or row.has("warning") or row.has("disabled"):
                 continue
@@ -69,9 +69,7 @@ def raise_target(client, section, listed):
     for row in table.find(cls="tc-item", tag="a"):
         lot = row.attrs.get("data-offer")
         if not lot:
-            link = re.fullmatch(
-                r"(?:https://funpay\.com)?/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", "")
-            )
+            link = re.fullmatch(LOCAL_LINK + r"/lots/offer\?id=([1-9]\d{0,18})", row.attrs.get("href", ""))
             lot = link[1] if link else None
         if (
             lot in listed
@@ -109,7 +107,7 @@ def inspect_lot(client, lot, section=None):
     forms = [
         f
         for f in root.find(tag="form")
-        if f.attrs.get("action") in {"/lots/offerSave", "https://funpay.com/lots/offerSave"}
+        if re.fullmatch(LOCAL_LINK + "/lots/offerSave", f.attrs.get("action", ""))
         and f.attrs.get("method", "").lower() == "post"
     ]
     if len(forms) != 1:
@@ -182,6 +180,84 @@ def record_lot(store, lot, state, fingerprint=None):
             "INSERT OR REPLACE INTO sleep_lots VALUES(?,?,?,?,?)",
             (store.account(), lot, state, fingerprint, int(time.time())),
         )
+
+
+def visibility_state(store):
+    with store.tx(False) as c:
+        row = c.execute(
+            "SELECT state FROM sleep_lots WHERE account=? AND lot=?", (store.account(), SHOWCASE)
+        ).fetchone()
+        return row[0] if row else "restored"
+
+
+def hidden(client):
+    """Read the seller's trade lock, only in the known settings layout."""
+    root = seller_page(client, "/account/settings")
+    menu = root.first(cls="menu-item-trade", tag="a")
+    lists = list(root.find(cls="setting-list", tag="div"))
+    if not menu or not menu.first(cls="badge", tag="span") or len(lists) != 1:
+        raise PilotError("Не удалось подтвердить настройки продавца.")
+    groups = list(lists[0].find(cls="setting-group", tag="div"))
+    if len(groups) < 2 or not groups[-1].first(cls="btn-notice-channel", tag="button"):
+        raise PilotError("Неизвестный формат настроек.")
+    switches = list(groups[-2].find(cls="megaswitch-radio", tag="li"))
+    active = [s for s in switches if s.has("active")]
+    if (
+        len(switches) != 2
+        or {s.attrs.get("data-value") for s in switches} != {"0", "1"}
+        or len(active) != 1
+        or any(s.has("disabled") or "disabled" in s.attrs for s in switches)
+    ):
+        raise PilotError("Показ предложений не подтверждён.")
+    return active[0].attrs["data-value"] == "1"
+
+
+def visibility_step(store, client, admins, sleeping):
+    """Change only the visibility of the seller's storefront, never an offer's active bit."""
+    require(client, "sleep")
+    state = visibility_state(store)
+    if state == "manual" and not sleeping:
+        record_lot(store, SHOWCASE, "restored")
+        return False
+    if state not in {"restored", "disabled"} or (not sleeping and state == "restored"):
+        return False
+    before = hidden(client)
+    if sleeping and state == "disabled":
+        if not before:
+            record_lot(store, SHOWCASE, "manual")
+            store.enqueue(
+                [("plugins", "Витрина открыта вручную. Pilot не будет скрывать её повторно.")], admins
+            )
+        return False
+    if before == sleeping:
+        record_lot(store, SHOWCASE, "manual" if sleeping else "restored")
+        if sleeping:
+            store.enqueue([("plugins", "Витрина уже скрыта. При выходе из сна Pilot её не откроет.")], admins)
+        return False
+    with store.tx():
+        require(client, "sleep")
+        if visibility_state(store) != state:
+            return False
+        record_lot(store, SHOWCASE, "disabling" if sleeping else "restoring")
+    try:
+        raw = client._request(
+            "/trade/tradeLockSettings",
+            {"userId": client.account["id"], "mode": int(sleeping)},
+            permission="sleep",
+        )
+        if raw.strip().startswith("{"):
+            response = result(raw)
+            if response.get("error") or response.get("errors") or response.get("success") is False:
+                raise PilotError("Изменение видимости отклонено.")
+        if hidden(client) != sleeping:
+            raise PilotError("Смена видимости не подтверждена.")
+    except Exception:
+        record_lot(store, SHOWCASE, "unknown")
+        raise
+    with store.tx():
+        record_lot(store, SHOWCASE, "disabled" if sleeping else "restored")
+        store.enqueue([("plugins", "Витрина скрыта." if sleeping else "Показ витрины восстановлен.")], admins)
+    return True
 
 
 def sleep_step(store, client, admins, sleeping, listed):

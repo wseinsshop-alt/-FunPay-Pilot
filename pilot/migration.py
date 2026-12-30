@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .errors import InputError
 
-VERSION = 2
+VERSION = 3
 LEGACY_TABLES = (
     "settings",
     "warehouses",
@@ -45,7 +45,15 @@ def migrate(db, cipher):
     if legacy and not {"stock", "warehouses", "bindings"}.issubset(tables):
         raise InputError("Неизвестная схема хранилища.")
     if version == VERSION:
-        if not {"vault", "units", "operations", "preferences", "buyers_orders"}.issubset(tables):
+        if not {
+            "vault",
+            "units",
+            "operations",
+            "preferences",
+            "buyers_orders",
+            "outbox",
+            "notice_attempts",
+        }.issubset(tables):
             raise InputError("Неполная схема хранилища.")
         return
     for sql in Path(__file__).with_name("schema.sql").read_text(encoding="utf-8").split(";"):

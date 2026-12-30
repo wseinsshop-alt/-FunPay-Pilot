@@ -248,7 +248,10 @@ class Deployment(unittest.TestCase):
             env={**os.environ, "NO_COLOR": "1"},
         )
         self.assertIn("ДЕМО", result.stdout)
-        self.assertIn("FunPay Pilot", result.stdout)
+        self.assertEqual(result.stdout.strip().splitlines()[0], "FunPay Pilot")
+        self.assertEqual(result.stdout.count("FunPay Pilot"), 1)
+        for credit in ("MIT", "Kewanmov", "yungspiderq", "funpayhub", "Qvvonk"):
+            self.assertIn(credit, result.stdout)
         self.assertNotIn("\033", result.stdout)
         for i in range(1, 6):
             self.assertEqual(result.stdout.count(f"0{i}/05"), 1)
@@ -261,6 +264,14 @@ class Deployment(unittest.TestCase):
         for report in (b"", b"Ran 0 tests in 0.000s\nOK", b"Ran 1 test in 1.0s\nRan 2 tests in 2.0s\n"):
             with self.assertRaises(m.Failure):
                 m.verified_tests(report)
+
+    def test_single_file_bootstrap_ignores_nearby_manager(self):
+        boot = self.root / "download"
+        boot.write_bytes((SRC / "install.sh").read_bytes())
+        (self.root / "deploy").mkdir()
+        (self.root / "deploy" / "manager.py").write_text("raise SystemExit(90)")
+        result = subprocess.run(["bash", str(boot), "--preview"], capture_output=True, text=True, check=True)
+        self.assertIn("Полный просмотр", result.stdout)
 
     def test_install_scripts(self):
         for name in ("install.sh", "uninstall.sh"):
@@ -337,6 +348,30 @@ class Database(unittest.TestCase):
         with self.assertRaises(InputError):
             Store(self.path, self.key)
         self.assertEqual(before, self.path.read_bytes())
+
+    def test_v2_upgrade_preserves_outbox_stock_and_auth(self):
+        s = Store(self.path, self.key)
+        s.connect(0, SECRET, {"id": 42, "account": "Seller", "_orders": {}})
+        s.enqueue([("system", "pending")], [11])
+        s.pset("review:5", "Ответ")
+        s.pset("enabled:online", True)
+        s.import_codes(s.warehouse("W"), b"one-unit")
+        with s.tx() as c:
+            c.execute("DROP TABLE notice_attempts")
+            c.execute("PRAGMA user_version=2")
+        s = Store(self.path, self.key)
+        self.assertEqual(s.read()[1], SECRET)
+        self.assertEqual(s.pget("review:5"), "Ответ")
+        self.assertTrue(s.enabled("online"))
+        self.assertEqual(s.warehouses()[0]["available"], 1)
+        ident, uid, kind, message = s.next_notice()
+        self.assertEqual((uid, kind, message), (11, "system", "pending"))
+        s = Store(self.path, self.key)
+        self.assertIsNone(s.next_notice())
+        self.assertEqual(s.notice_status(11)[0]["text"], "pending")
+        s.finish_notice(ident, True)
+        self.assertEqual(s.notice_status(11), [])
+        s.check()
 
     def test_encrypted_online_backup_and_restore(self):
         s = Store(self.path, self.key)

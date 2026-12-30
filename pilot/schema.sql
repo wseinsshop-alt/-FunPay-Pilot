@@ -56,3 +56,7 @@ CREATE TABLE IF NOT EXISTS event_keys(
 CREATE TABLE IF NOT EXISTS legacy_archive(
     account TEXT NOT NULL, kind TEXT NOT NULL, record BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS notice_attempts(
+    id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+    retry_at INTEGER, attempts INTEGER NOT NULL, code INTEGER
+);

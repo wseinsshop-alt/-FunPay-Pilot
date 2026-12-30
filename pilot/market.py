@@ -2,9 +2,8 @@
 
 import json
 import re
-import secrets
 
-from .funpay import Document, PilotError
+from .funpay import Document, PilotError, RateLimited
 from .orders import read_one, timestamp
 from .permissions import permitted
 
@@ -39,13 +38,13 @@ def _chat(client, node, *, after=0, content=None, action=None):
     obj = {
         "type": "chat_node",
         "id": node,
-        "tag": secrets.token_hex(8),
+        "tag": client.chat_tags.get(node, "") if isinstance(client.chat_tags, dict) else "",
         "data": {"node": node, "last_message": after, "content": ""},
     }
     request = (
         False
         if content is None
-        else {"action": "chat_message", "data": {"node": node, "last_message": after, "content": content}}
+        else {"action": "chat_message", "data": {"node": node, "last_message": 0, "content": content}}
     )
     data = result(
         client._request(
@@ -55,12 +54,21 @@ def _chat(client, node, *, after=0, content=None, action=None):
         )
     )
     try:
-        if content is not None and (
-            not isinstance(data.get("response"), dict) or data["response"].get("error")
-        ):
+        response = data.get("response")
+        if data.get("error"):
             raise ValueError
+        if content is not None:
+            if not isinstance(response, dict) or not response or response.get("success") is False:
+                raise ValueError
+            if error := response.get("error"):
+                if any(
+                    word in str(error).casefold()
+                    for word in ("слишком часто", "too frequently", "надто часто")
+                ):
+                    raise RateLimited(response.get("retry_after"))
+                raise ValueError
         for item in data["objects"]:
-            if item.get("type") != "chat_node":
+            if item.get("type") != "chat_node" or item.get("error"):
                 continue
             block = item["data"]
             if (
@@ -69,6 +77,10 @@ def _chat(client, node, *, after=0, content=None, action=None):
                 or not isinstance(block["messages"], list)
             ):
                 continue
+            if isinstance(client.chat_tags, dict):
+                from .feed import token
+
+                client.chat_tags[node] = token(item.get("tag"))
             return block["messages"]
     except (TypeError, KeyError, AttributeError, ValueError):
         pass
@@ -151,13 +163,18 @@ def reply(client, order, text):
             permission="review",
         )
     )
-    if response.get("error") or not response.get("content"):
+    if response.get("error") or response.get("errors") or response.get("success") is False:
         raise PilotError("Ответ не подтверждён.")
     latest = read_one(client, order.oid)
-    if latest.buyer != order.buyer or latest.replied is not True or latest.review != order.review:
+    if (
+        latest.buyer != order.buyer
+        or latest.seller != order.seller
+        or latest.state != "completed"
+        or latest.replied is not True
+        or latest.review != order.review
+    ):
         raise PilotError("Ответ не подтверждён.")
-    displayed = Document(response["content"]).root
-    if " ".join(text.split()) not in displayed.text():
+    if not latest.reply_text or latest.reply_text.replace("\r\n", "\n").strip() != text.strip():
         raise PilotError("Текст не удалось сверить.")
     return order.oid
 

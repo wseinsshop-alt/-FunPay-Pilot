@@ -7,11 +7,13 @@ import time
 from dataclasses import dataclass
 from html import escape
 
-from . import branding, plugins, support, ui, update_check
+from . import branding, lots, plugins, support, ui, update_check
 from . import plugin_ui as pu
 from . import settings as cfg
 from .errors import InputError
+from .funpay import AccessDenied, PilotError, RateLimited
 from .inventory import valid_order
+from .permissions import permitted
 from .telegram import TelegramError
 
 
@@ -47,6 +49,10 @@ class Dialogs:
             url = f"https://funpay.com/lots/{subject}/trade"
             hint = "Проверьте время последнего поднятия. После сверки возобновится обычное расписание."
             label = "Раздел"
+        elif subject == lots.SHOWCASE:
+            url = "https://funpay.com/account/settings"
+            hint = "Проверьте видимость предложений и установите её вручную. Pilot снимет только отметку о проверке."
+            label = "Витрина"
         else:
             url = f"https://funpay.com/lots/offerEdit?offer={subject}"
             hint = "Установите нужное состояние вручную. Pilot снимет отметку о паузе и не изменит лот."
@@ -54,13 +60,16 @@ class Dialogs:
         await self.prompt(
             uid,
             "reconcile",
-            f'<a href="{url}">{label} #{subject}</a> · осталось {len(issues)}.\n{hint}\n'
+            f'<a href="{url}">{label}{"" if subject == lots.SHOWCASE else " #" + subject}</a> · осталось {len(issues)}.\n{hint}\n'
             "Подтвердите только после проверки на FunPay.",
             (kind, subject, expected),
         )
 
     async def plugin_action(self, uid, page, text):
         s = self.store
+        if page == "history" and self.history.get(uid) == "support" and text.startswith(pu.TICKET_CHECK):
+            await self.check_ticket(uid, text.removeprefix(pu.TICKET_CHECK))
+            return
         if text == pu.STOP_ALL:
             with s.tx():
                 snap = s.snapshot()[2]
@@ -70,9 +79,10 @@ class Dialogs:
             return
         if text == pu.CHECK:
             note = await self.refresh_account(manual=True, check=True)
-            await self.show(
-                uid, note or "✅ Данные обновлены. Проверка не отправляет запросов на изменение FunPay."
-            )
+            if not note:
+                note = "✅ Данные обновлены. Проверка не отправляет запросов на изменение FunPay.\n\n"
+                note += ui.source_report(s.snapshot()[2])
+            await self.show(uid, note)
             return
         if text == pu.PREVIEW:
             oid = "DEMO123"
@@ -107,6 +117,8 @@ class Dialogs:
             self.pages[uid] = "history"
             self.offsets[uid] = 0
         elif text in {pu.ENABLE, pu.DISABLE}:
+            if page == "warehouses":
+                page = "delivery"
             if text == pu.ENABLE:
                 snapshot = s.snapshot()[2]
                 if reason := plugins.requirements(s, page, snapshot):
@@ -174,6 +186,56 @@ class Dialogs:
         else:
             raise InputError("Откройте раздел заново.")
         await self.show(uid)
+
+    async def check_ticket(self, uid, number):
+        s = self.store
+        if self.refresh_lock.locked():
+            raise InputError("Идёт синхронизация. Повторите после её окончания.")
+        async with self.refresh_lock:
+            rev, key, snap = s.read()
+            if (
+                not (key and self.connected and permitted("support"))
+                or s.get("blocked") == rev
+                or (s.pget("denied:ticket_status") or s.pget("denied:support"))
+            ):
+                raise InputError("Проверка обращений недоступна. Сверьте номер на сайте поддержки.")
+            if self.cooldown("ticket"):
+                raise InputError("Проверка недавно выполнялась. Повторите позже.")
+            with s.tx(False) as db:
+                row = db.execute(
+                    """SELECT subject FROM operations WHERE plugin='support' AND account=? AND state='done' AND ref=?""",
+                    (str(snap["id"]), number),
+                ).fetchone()
+            if not row:
+                raise InputError("Обращение этого продавца не найдено.")
+            oid = row[0]
+            s.set("next:ticket", int(time.time()) + 60)
+            try:
+                state = await asyncio.to_thread(support.ticket_state, key, number, oid)
+            except RateLimited as exc:
+                self.limit(exc)
+                raise InputError("Действует ограничение частоты запросов FunPay.") from None
+            except AccessDenied:
+                s.pset("denied:ticket_status", True)
+                raise InputError(
+                    "Поддержка отклонила чтение статуса. Проверьте обращение на сайте."
+                ) from None
+            except PilotError:
+                raise InputError(
+                    "Новый статус не подтверждён. Сохранены прежние сведения. Откройте ссылку на обращение."
+                ) from None
+            with s.tx():
+                if s.snapshot()[:2] != (rev, True):
+                    raise InputError("Аккаунт изменился.")
+                changed = s.pget("ticket:" + oid) != state
+                s.pset("ticket:" + oid, state)
+                s.pset("ticket_checked:" + oid, int(time.time()))
+                if changed:
+                    s.enqueue(
+                        [("plugins", f"Обращение №{number} по заказу #{oid} · {support.LABELS[state]}.")],
+                        self.admins - {uid},
+                    )
+        await self.show(uid, "✅ Статус обращения подтверждён.")
 
     async def edit(self, uid, kind, text):
         s = self.store

@@ -111,6 +111,32 @@ def connection_success(snap):
     return "✅ Аккаунт FunPay успешно подключён!"
 
 
+def source_report(snap):
+    """Report observed capabilities, without exposing session or order data."""
+    facts = (snap.get("_facts") or {}).values()
+    sources = (
+        ("Продажи", snap.get("scope") in {"sales", "page"}),
+        ("Лента заказов", snap.get("_feed_ready")),
+        ("Детали заказов", bool(snap.get("_facts"))),
+        ("Сведения о спорах", any(type(row.get("disputed")) is bool for row in facts)),
+        ("Отзывы", "review_count" in snap or any("review" in row for row in facts)),
+        ("Чаты", "_chats" in snap),
+        ("Лоты", "_lots" in snap),
+        ("Баланс", bool(snap.get("balances")) or present(snap.get("balance"))),
+        ("Доступно к выводу", bool(snap.get("available_balances")) or present(snap.get("available"))),
+    )
+    lines = ["<b>Проверка данных FunPay</b>"]
+    for symbol, available in (("✅ Получены", True), ("⚪ Не подтверждены", False)):
+        names = [name for name, result in sources if bool(result) == available]
+        if names:
+            lines.append(symbol + " · " + ", ".join(names))
+    if snap.get("_feed_gap"):
+        lines.append("⚠️ Лента прерывалась. Проверьте заказы за пропущенное время.")
+    if snap.get("_blocked_sources"):
+        lines.append("Часть запросов приостановлена. После восстановления доступа повторите проверку.")
+    return "\n".join(lines)
+
+
 def statistics_section(snap, key, title):
     group = snap.get("sales_stats", {}).get(key, {})
     rows = []
@@ -221,6 +247,9 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         for p, name in names.items():
             button = yes if p in active else nav if options.get("enabled", {}).get(p) else no
             buttons.append([button(name)])
+        if page == "account":
+            text += f"\n{SLEEP}  ·  {sleep_status}"
+            buttons.append([yes(SLEEP) if sleep else no(SLEEP)])
         return text, buttons + tail
     if page in PLUGINS:
         return pu.plugin(page, options)
@@ -243,9 +272,13 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
             note = "Чтение аккаунта отключено на сервере. Не присылайте ключ."
         elif not options.get("chat_input", True):
             note = "Ввод через Telegram отключён на сервере."
-        return f"<b>{GOLD}</b>\n" + (
-            "Ключ сохранён." if configured else "Ключ не добавлен."
-        ) + "\n" + note, rows + tail
+        lines = [f"<b>{GOLD}</b>", "Ключ сохранён." if configured else "Ключ не добавлен.", note]
+        if configured and read_allowed:
+            if connected:
+                lines.extend(["", source_report(snap)])
+            else:
+                lines.append("⚠️ Соединение с FunPay не подтверждено.")
+        return "\n".join(lines), rows + tail
     if page == "branding":
         if not connected or not snap.get("account"):
             return f"<b>{BRAND}</b>\nДля применения оформления подключите FunPay.", [[nav(GOLD), nav(BACK)]]
@@ -266,8 +299,30 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
     if page == "notices":
         prefs = options.get("notices", {})
         lines = []
+        for entry in options.get("notice_status", []):
+            state = "Повтор отложен" if entry["retry_at"] else "Доставка не подтверждена"
+            code = f" · HTTP {entry['code']}" if entry["code"] else ""
+            lines.append(f"⚠️ {state}{code} · {escape(entry['text'][:110])}")
+        if not connected:
+            lines.append("⚠️ Нет связи с FunPay. Проверьте Golden Key.")
+        else:
+            lines.append("Проверка каждые 2 мин · только новые события")
         buttons = []
         missing = set()
+        if not connected:
+            missing.update(
+                (
+                    "new_order",
+                    "closed_order",
+                    "cancelled_order",
+                    "message",
+                    "rating",
+                    "balance",
+                    "available",
+                    "review",
+                    "dispute",
+                )
+            )
         if "_orders" not in snap:
             missing.update(("new_order", "closed_order", "cancelled_order"))
         if "_chats" not in snap or snap.get("_chat_blocked"):
@@ -295,7 +350,7 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
         return (
             f"<b>{NOTIFY}</b> · ваши настройки\n" + "\n".join(lines),
-            rows + [[yes(cfg.ALL_ON), no(cfg.ALL_OFF)], *tail],
+            rows + [[yes(cfg.ALL_ON), no(cfg.ALL_OFF)], [nav(cfg.TEST_NOTICE)], *tail],
         )
     if page in {"sleep", "schedule"}:
         schedule = options.get("schedule") or {}
@@ -311,13 +366,28 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
             return f"<b>{cfg.SCHEDULE}</b>\n{details}\nДни указывают начало интервала.", rows + tail
         manage = options.get("sleep_lots", True)
         pending = options.get("pending_lots", 0)
+        showcase = options.get("showcase", False)
         rows = [[no(cfg.SLEEP_OFF) if sleep else yes(cfg.SLEEP_ON)], [nav(cfg.SCHEDULE)]]
         if not options.get("lot_access") or options.get("denied_sleep"):
             lots = "Управление лотами недоступно. Проверьте их вручную."
         else:
-            lots = "Приостанавливаю проверенные лоты." if manage else "Лоты остаются на витрине."
+            lots = "Режим · пауза отдельных проверенных лотов." if manage else "Лоты остаются на витрине."
+            if showcase:
+                lots = "Режим · скрывать все предложения, сохраняя настройки лотов."
+                mode = options.get("visibility")
+                if mode == "disabled":
+                    lots += "\nВитрина скрыта ботом."
+                elif mode == "manual":
+                    lots += "\nВидимость оставлена под ручным управлением."
+                elif mode == "unknown":
+                    lots += "\n⚠️ Видимость не подтверждена. Проверьте вручную."
+                elif sleep:
+                    lots += "\nОжидается сверка витрины."
             if not sleep and not pending:
-                rows.append([nav(cfg.PAUSE_ONLY if manage else cfg.MANAGE_LOTS)])
+                current = cfg.HIDE_SHOWCASE if showcase else cfg.MANAGE_LOTS if manage else cfg.PAUSE_ONLY
+                rows.extend(
+                    [[nav(k)] for k in (cfg.HIDE_SHOWCASE, cfg.MANAGE_LOTS, cfg.PAUSE_ONLY) if k != current]
+                )
             else:
                 lots += " Изменить режим можно после выхода из сна и сверки."
         if not sleep and options.get("unknown_sleep"):
@@ -326,7 +396,8 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         if override.get("until"):
             until = datetime.fromtimestamp(override["until"], cfg.MSK).strftime("%d.%m %H:%M")
             details += f"\nРучной режим до {until} МСК."
-        lots += f"\nЛотов на паузе или на проверке · {pending}"
+        if not showcase:
+            lots += f"\nЛотов на паузе или на проверке · {pending}"
         return (
             f"<b>{SLEEP}</b> · {sleep_status}\n{details}\n\n{lots}\n"
             "Поднятие во сне остановлено. Оплаченные заказы продолжают обрабатываться.",

@@ -93,7 +93,11 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.s.enabled(name))
                 await self.press(ui.CONFIRM)
                 self.assertTrue(self.s.enabled(name))
-                self.assertIn("Работает", self.b.render(1)[0])
+                if name == "online":
+                    self.assertIn("ожидание ответа", self.b.render(1)[0])
+                    self.assertNotIn("online", self.b.options(1)["active"])
+                else:
+                    self.assertIn("🟢 Работает", self.b.render(1)[0])
                 if name != "online":
                     await self.press(pu.HISTORY)
                     self.assertEqual(self.b.pages[1], "history")
@@ -103,6 +107,8 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.s.enabled(name))
                 await self.press(pu.ENABLE)
                 await self.press(ui.CONFIRM)
+        self.assertIn("Активные плагины: 6", await self.press("/start"))
+        self.s.pset("online_last", int(time.time()))
         self.assertIn("Активные плагины: 7", await self.press("/start"))
         reopened = Store(self.root / "db", self.s.key)
         bot = Bot(self.api, reopened, [1])
@@ -195,12 +201,55 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("raise", self.s.counters())
         self.assertNotIn(pu.CHECK_RAISE, ui.values(self.b.render(1)[1]))
 
+    async def test_visibility_choice_and_reconciliation(self):
+        from pilot import lots
+
+        self.connect()
+        for key in (ui.MENU, ui.ACCOUNT, ui.SLEEP, cfg.HIDE_SHOWCASE):
+            await self.press(key)
+        self.assertTrue(self.s.pget("sleep_showcase"))
+        self.assertIn("все предложения", self.b.render(1)[0])
+        lots.record_lot(self.s, lots.SHOWCASE, "unknown")
+        self.assertNotIn(cfg.MANAGE_LOTS, ui.values(self.b.render(1)[1]))
+        self.assertIn("account/settings", await self.press(pu.CHECK_SLEEP))
+        await self.press(ui.CONFIRM)
+        self.assertFalse(self.s.pending_lots())
+        await self.press(cfg.MANAGE_LOTS)
+        self.assertFalse(self.s.pget("sleep_showcase"))
+
     async def test_private_and_admin_only(self):
         await self.press("/start", uid=3)
         await self.press("/start", chat={"id": 1, "type": "group"})
         await self.press("/start", chat={"id": 2, "type": "private"})
         self.api.send.assert_not_called()
         self.api.call.assert_not_called()
+
+    async def test_refresh_only_saved_ticket_and_dedupe_updates(self):
+        self.connect()
+        with self.s.tx() as c:
+            c.execute("""INSERT INTO operations (account,plugin,subject,started,state,updated,ref)
+                         VALUES('42','support','ORDER',10,'done',10,'789')""")
+        self.b.pages[1] = "support"
+        self.assertIn("support.funpay.com/tickets/789", await self.press(pu.HISTORY))
+        page = '<div data-ticket-id="789" data-order-id="ORDER" data-status="closed"></div>'
+        with patch("pilot.support.request", return_value=page) as read:
+            await self.press(pu.TICKET_CHECK + "777")
+            read.assert_not_called()
+            self.assertIn("закрыто", await self.press(pu.TICKET_CHECK + "789"))
+            self.assertEqual(self.s.pget("ticket:ORDER"), "closed")
+            self.assertEqual(read.call_args.args[2], "/tickets/789")
+            self.assertNotIn("payload", read.call_args.kwargs)
+            self.assertEqual(self.s.claim()[:2], (2, "plugins"))
+            await self.press(pu.TICKET_CHECK + "789")
+            read.assert_called_once()
+            self.s.set("next:ticket", 0)
+            await self.press(pu.TICKET_CHECK + "789")
+            self.assertIsNone(self.s.claim())
+            self.s.set("next:ticket", 0)
+            read.return_value = page.replace("ORDER", "OTHER").replace("closed", "open")
+            self.assertIn("не подтверждён", await self.press(pu.TICKET_CHECK + "789"))
+            self.assertEqual(self.s.pget("ticket:ORDER"), "closed")
+            self.assertEqual(len(self.s.history("support")), 1)
 
     async def test_key_rotation_check_and_disconnect(self):
         self.connect()
@@ -293,6 +342,81 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
         self.s.connect(1, SECRET, SNAP)
         await self.press(ui.CONFIRM)
         self.assertEqual(self.s.warehouses()[0]["available"], 2)
+
+    async def test_warehouse_switch_and_guard(self):
+        self.connect()
+        self.b.pages[1] = "warehouses"
+        self.assertIn(pu.ENABLE, ui.values(self.b.render(1)[1]))
+        self.assertIn("привяжите", await self.press(pu.ENABLE))
+        self.s.bind("123", self.s.warehouse("Digits"))
+        await self.press(pu.ENABLE)
+        await self.press(ui.CONFIRM)
+        self.assertTrue(self.s.enabled("delivery"))
+        await self.press(pu.DISABLE)
+        self.assertFalse(self.s.enabled("delivery"))
+
+    async def test_notice_retry_isolated_and_durable(self):
+        self.connect()
+        self.s.observe(1, dict(SNAP, _orders={"A": "active"}), [1, 2])
+        self.api.send.side_effect = [
+            TelegramError(code=429, retry_after=5),
+            {"message_id": 12},
+            {"message_id": 13},
+        ]
+        await self.b.send_notice()
+        self.assertEqual(self.s.notice_count(), 0)
+        await self.b.send_notice()
+        self.assertEqual(self.s.notice_count(), 1)
+        self.assertEqual(self.api.send.call_args.args[0], 2)
+        restarted = Bot(self.api, Store(self.s.path, self.s.key), [1, 2])
+        await restarted.send_notice()
+        self.assertEqual(self.s.notice_count(), 1)
+        with patch("pilot.store.time.time", return_value=time.time() + 10):
+            await restarted.send_notice()
+        self.assertEqual(self.s.notice_count(), 2)
+        self.assertIsNone(self.s.next_notice())
+
+    async def test_notice_ambiguous_is_visible_no_replay(self):
+        self.connect()
+        self.s.enqueue([("message", "Строка <скрыто>")], [1])
+        self.api.send.side_effect = TelegramError()
+        await self.b.send_notice()
+        self.assertIsNone(self.s.next_notice())
+        self.b.pages[1] = "notices"
+        self.assertIn("Доставка не подтверждена", self.b.render(1)[0])
+        self.assertIn("&lt;скрыто&gt;", self.b.render(1)[0])
+        self.b.pages[2] = "notices"
+        self.assertNotIn("скрыто", self.b.render(2)[0])
+        self.s.disconnect()
+        self.assertEqual(self.s.notice_status(1), [])
+
+    async def test_notice_reservation_single_and_server_failure(self):
+        self.connect()
+        self.s.enqueue([("plugins", "Событие")], [1])
+        ident, *_ = self.s.next_notice()
+        self.assertIsNone(Store(self.s.path, self.s.key).next_notice())
+        self.s.defer_notice(ident, 503)
+        self.assertIsNone(self.s.next_notice())
+        self.assertEqual(self.s.next_notice(now=time.time() + 30)[0], ident)
+        self.s.set_notices(1, ["plugins"], False)
+        self.assertEqual(self.s.notice_status(1), [])
+
+    async def test_notification_delivery_button_is_private(self):
+        self.b.pages[1] = "notices"
+        await self.press(cfg.TEST_NOTICE)
+        self.assertEqual(self.api.send.call_count, 2)
+        self.assertEqual(self.api.send.call_args_list[0].args[0], 1)
+        self.assertIn("Проверка доставки", self.api.send.call_args_list[0].args[1])
+        self.assertEqual(len(self.api.send.call_args_list[0].args), 2)
+        self.assertEqual(self.s.menu(1), 501)
+
+    async def test_sleep_from_account(self):
+        self.connect()
+        for key in (ui.MENU, ui.ACCOUNT, ui.SLEEP, cfg.SLEEP_ON, ui.CONFIRM):
+            await self.press(key)
+        self.assertTrue(self.s.get("sleep_state"))
+        await self.press(ui.BACK)
+        self.assertEqual(self.b.pages[1], "account")
 
     async def test_templates_and_threshold(self):
         self.connect()

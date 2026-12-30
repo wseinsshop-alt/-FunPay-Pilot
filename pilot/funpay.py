@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import re
-import secrets
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -22,6 +21,7 @@ from urllib.request import (
 )
 
 BASE = "https://funpay.com"
+LOCAL_LINK = r"(?:https://funpay\.com)?(?:/(?:en|uk))?"
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 
 
@@ -133,7 +133,7 @@ def parse_account(html):
         ]
         link = links[0] if len(links) == 1 else None
         match = re.fullmatch(
-            r"(?:https://funpay\.com)?/users/([1-9][0-9]{0,19})/", link.attrs.get("href", "") if link else ""
+            LOCAL_LINK + r"/users/([1-9][0-9]{0,19})/", link.attrs.get("href", "") if link else ""
         )
         raw_id = data.get("userId", match[1] if match else None)
         if "userId" not in data and not match:
@@ -162,12 +162,16 @@ def parse_api_account(payload):
     """Validate the account response before trusting any financial fields."""
     try:
         envelope = json.loads(payload)
+        if isinstance(envelope, dict) and envelope.get("status") in ("UNAUTHORIZED", "UNAUTHENTICATED"):
+            raise SessionMissing("Сеанс FunPay не подтверждён.")
         if not isinstance(envelope, dict) or envelope.get("status") != "SUCCESS":
             raise ValueError
         data = envelope["data"]
         if not isinstance(data, dict):
             raise ValueError
         raw_id = data["user_id"]
+        if raw_id in (None, 0, "0", ""):
+            raise SessionMissing("На странице нет активного сеанса.")
         username = data["username"]
         if type(raw_id) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", str(raw_id)):
             raise ValueError
@@ -272,12 +276,30 @@ def parse_lot_balance(html, expected_id):
 def parse_rating(html):
     root = Document(html).root
     for cls in ("rating-value", "rating-score", "rating-number"):
-        text = value(root, cls)
+        block = root.first(cls=cls)
+        if block is None:
+            continue
+        text = value(block, "big") or block.text()
         if re.fullmatch(r"[0-5](?:[.,]\d{1,2})?", text):
             score = Decimal(text.replace(",", "."))
             if score <= 5:
                 return str(score)
     return ""
+
+
+def review_count(root):
+    candidates = []
+    for group in root.find(cls="param-item"):
+        if group.has("mb10") and group.first(cls="rating-value"):
+            candidates.append(value(group, "mb5"))
+    header = root.first(cls="profile-header-col-rating")
+    if header:
+        candidates.append(value(header, "rating-full-count"))
+    for label in candidates:
+        numbers = re.findall(r"[0-9]+", re.sub(r"\s+", "", label))
+        if len(numbers) == 1 and len(numbers[0]) <= 10:
+            return int(numbers[0])
+    return None
 
 
 def order_counts(orders):
@@ -326,9 +348,7 @@ def parse_orders(html):
     for row in root.find(cls="tc-item"):
         order_id = value(row, "tc-order").lstrip("#").strip()
         if not order_id:
-            link = re.fullmatch(
-                r"(?:https://funpay\.com)?/orders/([A-Za-z0-9]{1,32})/?", row.attrs.get("href", "")
-            )
+            link = re.fullmatch(LOCAL_LINK + r"/orders/([A-Za-z0-9]{1,32})/?", row.attrs.get("href", ""))
             if link:
                 order_id = link[1]
         if not re.fullmatch(r"[a-zA-Z0-9]{1,32}", order_id):
@@ -420,6 +440,12 @@ class FunPayClient:
         self._last_request = 0
         self.write_guard = None
         self.listed = None
+        self.online_tag = ""
+        self.chat_tags = {}
+        self.online = None
+        self.locale = ""
+        self.review_count = None
+        self.is_seller = None
 
     def _request(self, path, form=None, *, json_body=None, permission=None):
         from .permissions import permitted
@@ -431,17 +457,37 @@ class FunPayClient:
             "/api/account/get",
             "/api/orders/get",
             "/api/catalog/get",
+            "/api/events/get",
+            "/account/settings",
+            "/trade/tradeLockSettings",
             "/lots/raise",
             "/lots/offerSave",
             "/orders/review",
         ) and not re.fullmatch(
-            r"(?:/users/\d+/|/lots/offer\?id=[1-9]\d{0,18}|/lots/offerEdit\?(?:node=[1-9]\d{0,12}&)?offer=[1-9]\d{0,18}|/lots/[1-9]\d{0,12}/trade)",
+            r"(?:/api/events/get\?after=(?:[a-zA-Z0-9._~-]|%[0-9A-F]{2}){1,4096}|/users/\d+/|"
+            r"/orders/[A-Z0-9]{8}/|/lots/offer\?id=[1-9]\d{0,18}|"
+            r"/lots/offerEdit\?(?:node=[1-9]\d{0,12}&)?offer=[1-9]\d{0,18}|/lots/[1-9]\d{0,12}/trade)",
             path,
         ):
             raise PilotError("Неизвестный маршрут.")
-        if path in {"/lots/raise", "/lots/offerSave", "/orders/review"}:
-            required = {"/lots/raise": "raise", "/lots/offerSave": "sleep", "/orders/review": "review"}[path]
+        writes = {
+            "/lots/raise": "raise",
+            "/lots/offerSave": "sleep",
+            "/trade/tradeLockSettings": "sleep",
+            "/orders/review": "review",
+        }
+        if path in writes:
+            required = writes[path]
             if permission != required or not form:
+                raise PermissionError
+            if path == "/trade/tradeLockSettings" and (
+                not self.account
+                or not isinstance(form, dict)
+                or set(form) != {"userId", "mode"}
+                or form["userId"] != self.account["id"]
+                or type(form["mode"]) is not int
+                or form["mode"] not in (0, 1)
+            ):
                 raise PermissionError
         elif path == "/runner/":
             if not isinstance(form, dict) or (
@@ -460,6 +506,9 @@ class FunPayClient:
             raise PermissionError
         self._last_request = time.monotonic()
         headers = {"User-Agent": self.agent, "Accept": "text/html,application/json"}
+        localized = self.locale if not path.startswith("/api/") else ""
+        if path.startswith("/api/"):
+            headers["Accept"] = "application/json"
         data = None
         if json_body is not None:
             headers.update(
@@ -473,14 +522,21 @@ class FunPayClient:
                     "Content-Type": "application/x-www-form-urlencoded",
                     "X-Requested-With": "XMLHttpRequest",
                     "Origin": BASE,
-                    "Referer": BASE + ("/chat/" if path == "/runner/" else "/"),
+                    "Referer": BASE + localized + ("/chat/" if path == "/runner/" else "/"),
                 }
             )
         try:
-            with self.opener.open(Request(BASE + path, data=data, headers=headers), timeout=20) as r:
+            with self.opener.open(
+                Request(BASE + localized + path, data=data, headers=headers), timeout=20
+            ) as r:
                 body = r.read(8 * 1024 * 1024 + 1)
         except HTTPError as exc:
             exc.close()
+            if 300 <= exc.code < 400:
+                # Recognize the site's login wall but never follow a redirect with credentials.
+                destination = (exc.headers or {}).get("Location") or ""
+                if re.fullmatch(LOCAL_LINK + r"/account/(?:login|blocked)/?(?:[?#].*)?", destination):
+                    raise SessionMissing("FunPay запросил повторный вход.") from None
             if exc.code == 429:
                 raise RateLimited((exc.headers or {}).get("Retry-After")) from None
             if exc.code in (401, 403):
@@ -508,6 +564,10 @@ class FunPayClient:
             return self.account
         data, profile = parse_api_account(payload)
         self.account = profile
+        if data.get("locale") in ("en", "uk"):
+            self.locale = "/" + data["locale"]
+        if type(data.get("is_seller")) is bool:
+            self.is_seller = data["is_seller"]
         session = data.get("session")
         self.csrf = str(session.get("csrf_token") or "") if isinstance(session, dict) else ""
         self._profile_payload = payload
@@ -536,6 +596,13 @@ class FunPayClient:
             raise ProfileError("Чужой профиль.")
         from .lots import profile_lots
 
+        root = Document(html).root
+        header = root.first(cls="profile-header")
+        self.review_count = review_count(root)
+        if header and value(header, "mr4") == self.account["username"]:
+            name = header.first(tag="h1")
+            if name and name.has("mb40"):
+                self.online = name.has("online")
         self.listed = profile_lots(html, current["id"])
         return parse_rating(html)
 
@@ -543,13 +610,14 @@ class FunPayClient:
         if self.account is None:
             self.profile()
         html = self._request("/orders/trade")
-        profile, _ = parse_account(html)
+        profile, csrf = parse_account(html)
         root = Document(html).root
         header = value(root, "page-header").casefold()
         if profile["id"] != self.account["id"] or not any(
             header.startswith(s) for s in ("мои продажи", "my sales", "мої продажі")
         ):
             raise ProfileError("Не удалось подтвердить продажи этого профиля.")
+        self.csrf = csrf or self.csrf
         orders = parse_orders(root)
         row_count = sum(1 for _ in root.find(cls="tc-item"))
         if row_count and not orders:
@@ -561,63 +629,34 @@ class FunPayClient:
         return orders
 
     def keep_online(self):
-        """Refresh presence through a read-only account counter subscription."""
+        """Read the seller's counters using the normal runner session."""
         if not self.account or not self.csrf:
-            raise PilotError("Сеанс не подтверждён.")
-        uid = str(self.account["id"])
-        obj = {"type": "orders_counters", "id": uid, "tag": secrets.token_hex(8), "data": False}
+            raise PilotError("Сессия не подтверждена.")
+        uid = self.account["id"]
+        obj = {"type": "orders_counters", "id": uid, "tag": self.online_tag, "data": False}
         raw = self._request(
             "/runner/",
-            {"objects": json.dumps([obj]), "request": "false", "csrf_token": self.csrf},
+            {
+                "objects": json.dumps([obj]),
+                "request": "false",
+                "csrf_token": self.csrf,
+            },
             permission="online",
         )
         try:
             reply = json.loads(raw)
-            if not reply.get("error") and any(
-                item.get("type") == "orders_counters"
-                and str(item.get("id")) == uid
-                and not item.get("error")
-                for item in reply["objects"]
-            ):
-                return
-        except (TypeError, ValueError, KeyError, AttributeError):
-            pass
-        raise PilotError("FunPay не подтвердил связь.")
+            if reply.get("error"):
+                raise ValueError
+            for item in reply["objects"]:
+                if item.get("type") != obj["type"] or str(item.get("id")) != str(uid):
+                    continue
+                if isinstance(item.get("data"), dict) and not item.get("error"):
+                    from .feed import token
 
-    def chats(self):
-        if self.account is None:
-            self.profile()
-        if not self.csrf:
-            raise PilotError("Отсутствует CSRF для чтения списка чатов.")
-        subscription = {
-            "type": "chat_bookmarks",
-            "id": str(self.account["id"]),
-            "tag": secrets.token_hex(8),
-            "data": False,
-        }
-        try:
-            reply = json.loads(
-                self._request(
-                    "/runner/",
-                    {
-                        "objects": json.dumps([subscription]),
-                        "request": "false",
-                        "csrf_token": self.csrf,
-                    },
-                )
-            )
-            obj = next(
-                (
-                    x
-                    for x in reply["objects"]
-                    if x.get("type") == "chat_bookmarks"
-                    and str(x.get("id", self.account["id"])) == str(self.account["id"])
-                ),
-                {},
-            )
-            html = obj["data"]["html"]
-            if not isinstance(html, str):
-                raise TypeError
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-            raise PilotError("Формат списка чатов изменился или доступ отклонён.") from None
-        return parse_chats(html)
+                    self.online_tag = token(item.get("tag"))
+                    return
+            if self.online_tag and reply["objects"] == []:
+                return
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        raise PilotError("FunPay не подтвердил сеанс.")

@@ -92,6 +92,75 @@ class Sources(unittest.TestCase):
             self.assertEqual(lots.raise_target(self.client, "7", self.client.listed), "8")
             self.assertIsNone(lots.raise_target(self.client, "7", {"456": "7"}))
 
+    def test_localized_session_review_count_and_lot_links(self):
+        from io import BytesIO
+
+        account = json.loads(ACCOUNT)
+        account["data"].update(locale="en", is_seller=True)
+        del account["data"]["review_count"]
+        html = """<body><a class="user-link-dropdown" href="/en/users/42/">
+            <div class="user-link-name">Seller</div></a>"""
+        profile = (
+            html
+            + """<div class="profile-header"><h1 class="online mb40"><span class="mr4">Seller</span></h1>
+              <div class="profile-header-col-rating"><div class="rating-value"><span class="big">4.97</span> / 5</div>
+              <div class="rating-full-count">1 234 reviews</div></div></div>
+              <div class="offer"><div class="offer-list-title"><a href="/en/lots/7/">Test</a>
+              <a class="btn-plus" href="/en/lots/7/trade">Offers</a></div>
+              <a class="tc-item" href="/en/lots/offer?id=123"></a></div>"""
+        )
+        replies = {
+            "https://funpay.com/api/account/get": json.dumps(account),
+            "https://funpay.com/en/runner/": '{"objects":[]}',
+            "https://funpay.com/en/orders/trade": html + '<h1 class="page-header">My sales</h1>',
+            "https://funpay.com/en/users/42/": profile,
+        }
+        with (
+            patch.object(
+                self.client.opener,
+                "open",
+                side_effect=lambda req, timeout: BytesIO(replies[req.full_url].encode()),
+            ),
+            patch("pilot.funpay.time.sleep"),
+        ):
+            snap = connection.fetch(KEY, client=self.client, include_events=True)
+        self.assertEqual(snap["rating"], "4.97")
+        self.assertTrue(snap["_online"])
+        self.assertEqual(snap["review_count"], 1234)
+        self.assertEqual(snap["_lots"], {"123": "7"})
+
+    def test_login_redirect_stops_without_following(self):
+        from pilot.funpay import SessionMissing, parse_api_account
+
+        with self.assertRaises(SessionMissing):
+            parse_api_account('{"status":"UNAUTHORIZED"}')
+        with patch.object(
+            self.client.opener,
+            "open",
+            side_effect=HTTPError(
+                "https://funpay.com/api/account/get",
+                302,
+                "",
+                {"Location": "https://funpay.com/en/account/login"},
+                None,
+            ),
+        ) as opener:
+            with self.assertRaises(SessionMissing):
+                self.client.profile()
+            opener.assert_called_once()
+
+    def test_support_readback_is_read_only_and_linked(self):
+        page = '<div data-ticket-id="77" data-order-id="O1" data-status="pending">closed</div>'
+        with patch("pilot.support.request", return_value=page):
+            self.assertEqual(support.ticket_state(KEY, "77", "O1"), "pending")
+            for number, oid in (("78", "O1"), ("77", "O2"), ("77/../88", "O1")):
+                with self.assertRaises(PilotError):
+                    support.ticket_state(KEY, number, oid)
+        with self.assertRaises(PilotError):
+            support.request(None, support.SUPPORT, "/tickets/77", payload=b"change")
+        with self.assertRaises(PilotError):
+            support.request(None, "https://other.invalid", "/tickets/77")
+
     def test_only_explicitly_available_money_and_singular_dates(self):
         from pilot.funpay import parse_account_details
         from pilot.profile_stats import age

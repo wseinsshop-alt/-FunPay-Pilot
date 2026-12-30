@@ -17,9 +17,18 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from .funpay import AccessDenied, Document, NoRedirect, PilotError, RateLimited
 from .inventory import valid_order
 from .market import require
+from .permissions import permitted
 from .settings import MSK
 
 SUPPORT = "https://support.funpay.com"
+TICKET = re.compile(r"[1-9][0-9]{0,19}")
+LABELS = {
+    "open": "создано",
+    "active": "открыто",
+    "pending": "ожидает ответа",
+    "resolved": "решено",
+    "closed": "закрыто",
+}
 
 
 def request(opener, base, path, *, payload=None, headers=None):
@@ -27,8 +36,10 @@ def request(opener, base, path, *, payload=None, headers=None):
         (SUPPORT, "/"),
         (SUPPORT, "/tickets/new/1"),
         (SUPPORT, "/tickets/create/1"),
-    }:
+    } and not (base == SUPPORT and payload is None and re.fullmatch(r"/tickets/[1-9][0-9]{0,19}", path)):
         raise PilotError("Неизвестный маршрут.")
+    if (path == "/tickets/create/1") != (payload is not None):
+        raise PilotError("Недопустимый метод обращения.")
     try:
         with opener.open(Request(base + path, data=payload, headers=headers or {}), timeout=15) as result:
             raw = result.read(2_000_001)
@@ -46,10 +57,7 @@ def request(opener, base, path, *, payload=None, headers=None):
     return raw.decode("utf-8", errors="replace")
 
 
-def prepare_ticket(client, key, order):
-    require(client, "support")
-    if not valid_order(order.oid) or not order.safe_paid or str(client.account["id"]) != order.seller:
-        raise PilotError("Отправка не разрешена.")
+def session(key):
     # Exact support origin only, no redirect, no shared session with other hosts.
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
         raise PilotError("Неверная сессия.")
@@ -76,7 +84,35 @@ def prepare_ticket(client, key, order):
                 False,
             )
         )
-    opener = build_opener(NoRedirect(), HTTPCookieProcessor(jar))
+    return build_opener(NoRedirect(), HTTPCookieProcessor(jar))
+
+
+def ticket_state(key, number, oid):
+    """Only a stored ticket ID and a matching order in the ticket metadata are accepted."""
+    if not permitted("support") or not TICKET.fullmatch(number) or not valid_order(oid):
+        raise PilotError("Неизвестное обращение.")
+    raw = request(session(key), SUPPORT, "/tickets/" + number, headers={"User-Agent": "FunPay-Pilot"})
+    root = Document(raw).root
+    records = [node for node in root.find() if node.attrs.get("data-ticket-id") == number]
+    if len(records) != 1:
+        raise PilotError("Статус обращения не подтверждён.")
+    meta = records[0]
+    order_id = meta.attrs.get("data-order-id", "").removeprefix("#")
+    if order_id != oid:
+        raise PilotError("Заказ обращения не подтверждён.")
+    name = meta.attrs.get("data-status", "").casefold()
+    if name == "open":
+        name = "active"
+    if name not in LABELS:
+        raise PilotError("Неизвестный статус обращения.")
+    return name
+
+
+def prepare_ticket(client, key, order):
+    require(client, "support")
+    if not valid_order(order.oid) or not order.safe_paid or str(client.account["id"]) != order.seller:
+        raise PilotError("Отправка не разрешена.")
+    opener = session(key)
     headers = {"User-Agent": client.agent}
     home = Document(request(opener, SUPPORT, "/", headers=headers)).root.first(tag="body")
     try:
@@ -157,7 +193,7 @@ def send_ticket(client, order, delivered, prepared, *, note=None):
         url = urlsplit(result["action"]["url"])
         if url.netloc not in ("", "support.funpay.com") or url.scheme not in ("", "https"):
             raise ValueError
-        match = re.fullmatch(r"/tickets/(\d{1,20})/?", url.path)
+        match = re.fullmatch(r"/tickets/([1-9][0-9]{0,19})/?", url.path)
         if not match:
             raise ValueError
         return match[1]

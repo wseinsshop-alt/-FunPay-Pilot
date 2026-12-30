@@ -13,29 +13,43 @@ if ! "$preview" && [[ "$(id -u)" != 0 ]]; then
     exit 1
 fi
 
-cyan='' mint='' dim='' reset='' width=0
-if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
-    cyan=$'\033[1;96m' mint=$'\033[1;92m' dim=$'\033[90m' reset=$'\033[0m'
+cyan='' lilac='' dim='' reset='' width=0
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
     width="$(tput cols 2>/dev/null || echo 0)"
+    if [[ ! -v NO_COLOR ]]; then
+        cyan=$'\033[1;96m' lilac=$'\033[1;95m' dim=$'\033[90m' reset=$'\033[0m'
+    fi
 fi
+wide=false
 if [[ "$width" =~ ^[0-9]+$ && "$width" -ge 60 && "$(locale charmap 2>/dev/null)" == UTF-8 ]]; then
-    printf '\n  %s╭─────────────────────────────────────────────────────╮%s\n' "$dim" "$reset"
-    printf '  %s│%s      ◢◤   %sFunPay Pilot%s                              %s│%s\n' "$dim" "$cyan" "$cyan" "$reset" "$dim" "$reset"
-    printf '  %s│%s   ◢◤ %s◢◤%s   Telegram-бот   ·   7 плагинов             %s│%s\n' "$dim" "$cyan" "$mint" "$reset" "$dim" "$reset"
-    printf '  %s╰─────────────────────────────────────────────────────╯%s\n' "$dim" "$reset"
+    wide=true
+fi
+printf '\n'
+if "$wide"; then
+    printf '  %s%s   %s%s%s\n' "$cyan" '█▀▀▀             █▀▀▄           ' "$lilac" '█▀▀▄ ▀ █      ▄ ' "$reset"
+    printf '  %s%s   %s%s%s\n' "$cyan" '█▄▄  █  █ █▀▀▄   █▄▄▀ ▄▀▀█ █  █ ' "$lilac" '█▄▄▀ █ █ ▄▀▀▄ █▀' "$reset"
+    printf '  %s%s   %s%s%s\n' "$cyan" '█    █  █ █  █   █    █  █ █  █ ' "$lilac" '█    █ █ █  █ █ ' "$reset"
+    printf '  %s%s   %s%s%s\n' "$cyan" '█    ▀▄▄█ █  █   █    ▀▄▄█ ▀▄▄█ ' "$lilac" '█    █ █ ▀▄▄▀ ▀▄' "$reset"
+    printf '  %s                           ▄▄▄▀%s\n' "$cyan" "$reset"
 else
-    printf '\n  %sFunPay Pilot%s  ·  Установка\n' "$cyan" "$reset"
+    printf '  %sFunPay Pilot%s\n' "$cyan" "$reset"
 fi
 if "$preview"; then printf '\n  ДЕМО  ·  Без изменений системы\n'; fi
 printf '\n  %s01/05%s  ' "$cyan" "$reset"
-if [[ "$width" =~ ^[0-9]+$ && "$width" -ge 60 ]]; then
+if "$wide"; then
     printf '%s━━%s────────%s  ' "$cyan" "$dim" "$reset"
 fi
 printf 'Система и зависимости\n'
+project="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+local_checkout=false
+# A single downloaded bootstrap must never run a neighbouring /tmp/deploy/manager.py.
+if [[ ${0##*/} == install.sh && -f "$0" && -f "$project/deploy/manager.py" &&
+      -f "$project/pilot/__init__.py" && -f "$project/requirements.lock" ]]; then
+    local_checkout=true
+fi
 if "$preview"; then
-    manager="$(dirname -- "$0")/deploy/manager.py"
-    if [[ -f "$manager" ]]; then
-        python3 -I -B "$manager" preview
+    if "$local_checkout"; then
+        python3 -I -B "$project/deploy/manager.py" preview
     else
         echo '  Полный просмотр доступен из каталога проекта.'
     fi
@@ -64,8 +78,8 @@ if ((${#packages[@]})); then
     apt-get install -y --no-install-recommends --no-remove "${packages[@]}"
 fi
 python3 -I -c 'import sys; sys.exit(sys.version_info[:2] not in {(3,12),(3,13)})' || { echo 'Требуется Python 3.12 или 3.13.'; exit 1; }
-if [[ -f "$0" && -f "$(dirname -- "$0")/deploy/manager.py" ]]; then
-    src="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+if "$local_checkout"; then
+    src="$project"
 else
     src="$(mktemp -d)"
     trap 'rm -rf -- "$src"' EXIT

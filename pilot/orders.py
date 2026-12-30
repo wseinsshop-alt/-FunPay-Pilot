@@ -2,10 +2,10 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
-from .funpay import PilotError
+from .funpay import Document, PilotError, parse_account
 from .inventory import valid_lot, valid_order
 
 STATES = {
@@ -38,6 +38,19 @@ def timestamp(value):
     return None
 
 
+def dispute_flag(value):
+    """Only explicit flags establish the absence of a dispute."""
+    if type(value) is bool:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    if isinstance(value, dict):
+        value = value.get("status")
+    if isinstance(value, str):
+        return {"open": True, "active": True, "closed": False, "none": False}.get(value)
+    return None
+
+
 @dataclass(frozen=True)
 class Order:
     oid: str
@@ -55,6 +68,8 @@ class Order:
     visible: bool
     created_at: int | None
     paid_at: int | None
+    reply_text: str | None = field(default=None, repr=False)
+    check_header: bool = False
 
     @property
     def safe_paid(self):
@@ -93,14 +108,12 @@ def parse_order(item, oid, expected):
         ):
             state = "unknown"
         flags = [
-            item[k]
+            dispute_flag(item[k])
             for k in ("is_disputed", "disputed", "dispute", "in_dispute", "arbitration", "has_dispute")
             if k in item
         ]
         disputed = None
-        if state == "disputed" or any(
-            v is True or (isinstance(v, dict) and v.get("status") == "open") for v in flags
-        ):
+        if state == "disputed" or any(v is True for v in flags):
             disputed = True
             state = "disputed"
         elif flags and all(v is False for v in flags):
@@ -110,8 +123,8 @@ def parse_order(item, oid, expected):
         if (item.get("section") or {}).get("type_id") != "lot" or not valid_lot(lot):
             lot = None
         qty = detail.get("amount")
-        if isinstance(qty, str) and re.fullmatch(r"[1-9][0-9]{0,2}", qty):
-            qty = int(qty)
+        if isinstance(qty, str) and re.fullmatch(r"[1-9][0-9]{0,2}(?:\.0{1,8})?", qty):
+            qty = int(qty.partition(".")[0])
         if isinstance(qty, float) and qty.is_integer():
             qty = int(qty)
         if type(qty) is not int or not 1 <= qty <= 100:
@@ -127,6 +140,7 @@ def parse_order(item, oid, expected):
         )
         review = None
         replied = None
+        reply_text = None
         visible = False
         if "review" in item:
             data = item["review"]
@@ -143,6 +157,7 @@ def parse_order(item, oid, expected):
                     review = 0
                 if "reply" in data and (data["reply"] is None or isinstance(data["reply"], str)):
                     replied = bool(data["reply"])
+                    reply_text = data["reply"]
         return Order(
             oid,
             seller,
@@ -159,6 +174,8 @@ def parse_order(item, oid, expected):
             visible,
             timestamp(item.get("created_at")),
             timestamp(item.get("paid_at")),
+            reply_text,
+            not flags and state == "active" and bool(re.fullmatch(r"[A-Z0-9]{8}", oid)),
         )
     except (KeyError, TypeError, AttributeError, ValueError):
         raise PilotError("Площадка не подтвердила заказ продавца.") from None
@@ -188,8 +205,47 @@ def read_orders(client, ids):
     return confirmed
 
 
+def check_order_header(client, order):
+    """A missing API flag is not an all-clear. Only trust the seller's matching order header."""
+    if not order.check_header or order.disputed is not None or order.state != "active":
+        return order
+    if order.seller != str(client.account["id"]) or not re.fullmatch(r"[A-Z0-9]{8}", order.oid):
+        raise PilotError("Нельзя подтвердить владельца заказа.")
+    html = client._request(f"/orders/{order.oid}/")
+    owner, _ = parse_account(html)
+    headings = list(Document(html).root.find(tag="h1", cls="page-header"))
+    if str(owner["id"]) != order.seller or len(headings) != 1:
+        raise PilotError("Чужая или неоднозначная страница заказа.")
+    header = headings[0]
+    if re.findall(r"#([A-Za-z0-9]+)", header.text()) != [order.oid]:
+        raise PilotError("Номер заказа не совпал.")
+    tags = [header, *header.find(tag="span")]
+    markers = []
+    for node in tags:
+        for name in ("data-disputed", "data-in-dispute", "data-has-dispute", "data-dispute-status"):
+            if name in node.attrs:
+                token = node.attrs[name].strip().casefold()
+                markers.append(
+                    {"0": False, "1": True, "true": True, "false": False}.get(token, dispute_flag(token))
+                )
+    if True in markers or any(
+        node.text().casefold() in {"спор", "открыт спор", "арбитраж", "disputed", "arbitration", "спір"}
+        for node in tags
+    ):
+        return replace(order, state="disputed", disputed=True)
+    if any(node.has("text-warning") or node.has("text-success") for node in tags):
+        return replace(order, state="unknown")
+    if (
+        markers
+        and all(flag is False for flag in markers)
+        and any(node.text().casefold() in {"оплачен", "оплачено", "paid", "оплачений"} for node in tags)
+    ):
+        return replace(order, disputed=False)
+    return order
+
+
 def read_one(client, oid):
     order = read_orders(client, [oid]).get(oid)
     if order is None:
         raise PilotError("Заказ не подтверждён для этого продавца.")
-    return order
+    return check_order_header(client, order)

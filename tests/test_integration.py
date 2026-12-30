@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from cryptography.fernet import Fernet
 
-from pilot import plugins
+from pilot import lots, plugins
 from pilot.bot import Bot
 from pilot.funpay import AccessDenied, RateLimited
 from pilot.permissions import FLAGS
@@ -62,6 +62,11 @@ class Marketplace:
         self.writes = []
         self.listed = True
         self.version = 1
+        self.hidden = False
+        self.visibility_error = False
+        self.sales_access = True
+        self.order_header = ""
+        self.page_status = "Оплачен"
 
     def open(self, request, timeout):
         url = urlsplit(request.full_url)
@@ -97,15 +102,35 @@ class Marketplace:
             }
         if path == "/users/42/":
             return PROFILE if self.listed else HEADER
+        if path == "/account/settings":
+            menu = '<a class="menu-item-trade"><span class="badge">0</span></a>' if self.sales_access else ""
+            return (
+                HEADER
+                + menu
+                + f"""
+                <div class="setting-list"><div class="setting-group">
+                <li class="megaswitch-radio {"" if self.hidden else "active"}" data-value="0"></li>
+                <li class="megaswitch-radio {"active" if self.hidden else ""}" data-value="1"></li>
+                </div><div class="setting-group"><button class="btn-notice-channel"></button></div></div>"""
+            )
+        if path == "/trade/tradeLockSettings":
+            if form["userId"] != "42" or form["mode"] not in {"0", "1"}:
+                raise AssertionError("Wrong scope")
+            self.writes.append(("visibility", form["mode"]))
+            if not self.visibility_error:
+                self.hidden = form["mode"] == "1"
+            return {"success": True}
         if path == "/orders/trade":
             return (
                 HEADER
                 + '<h1 class="page-header">Мои продажи</h1>'
                 + "".join(
-                    f'<a class="tc-item" href="/orders/{oid}/"><div class="tc-status">Оплачен</div></a>'
+                    f'<a class="tc-item" href="/orders/{oid}/"><div class="tc-status">{self.page_status}</div></a>'
                     for oid in self.sales
                 )
             )
+        if path == "/orders/SALE1234/":
+            return HEADER + self.order_header
         if path == "/api/orders/get":
             return {"status": "SUCCESS", "data": {oid: self.sales[oid] for oid in form["order_uids"]}}
         if path == "/lots/7/trade":
@@ -122,6 +147,7 @@ class Marketplace:
             obj = json.loads(form["objects"])[0]
             if obj["type"] == "orders_counters":
                 assert form["request"] == "false"
+                obj["data"] = {"seller": 0, "buyer": 0}
                 return {"objects": [obj]}
             if obj["type"] == "chat_bookmarks":
                 obj["data"] = {"html": ""}
@@ -142,7 +168,7 @@ class Marketplace:
                     }
                 )
             obj["data"] = {"node": {"name": node}, "messages": messages}
-            return {"objects": [obj], "response": {}}
+            return {"objects": [obj], "response": {"success": True}}
         if path == "/lots/offerEdit?node=7&offer=123":
             return (
                 HEADER
@@ -279,6 +305,40 @@ class FullSync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s.counters()["payout"], 1)
         self.assertNotIn("synthetic-unit", str(s.snapshot()))
 
+    async def test_dispute_on_sales_page_overrides_conflicting_payment(self):
+        self.market.sales["D"] = sale("D", 9, int(time.time()))
+        self.market.page_status = "Спор"
+        await self.sync()
+        snap = self.s.snapshot()[2]
+        self.assertEqual(snap["_orders"]["D"], "disputed")
+        self.assertTrue(snap["_facts"]["D"]["disputed"])
+        self.assertEqual(snap["active"], 0)
+        self.assertFalse(self.market.writes)
+
+    async def test_missing_dispute_requires_exact_seller_header_before_delivery(self):
+        now = int(time.time())
+        w = self.s.warehouse("W")
+        self.s.import_codes(w, b"synthetic-unit")
+        self.s.bind("123", w)
+        plugins.toggle(self.s, "delivery", True, self.s.snapshot()[2], now - 60)
+        item = sale("SALE1234", 9, now - 1)
+        del item["disputed"]
+        self.market.sales["SALE1234"] = item
+        line = '<h1 class="page-header" data-disputed="0">Заказ #SALE1234 <span>Оплачен</span></h1>'
+        for unsafe in (
+            line.replace("SALE1234", "OTH12345"),
+            line.replace('data-disputed="0"', "") + '<div data-disputed="0">paid</div>',
+            line.replace("Оплачен", "Закрыт"),
+            line.replace('data-disputed="0"', 'data-disputed="0" data-in-dispute="unknown"'),
+        ):
+            self.market.order_header = unsafe
+            await self.sync()
+            self.assertFalse(self.market.writes)
+        self.market.order_header = line
+        await self.sync()
+        await self.sync()
+        self.assertEqual(self.market.writes, [("message", "users-9-42", "Заказ #SALE1234\nsynthetic-unit")])
+
     async def test_sleep_wake_and_read_only_check(self):
         self.s.set("sleep_override", {"baseline": False, "active": True})
         await self.sync(check=True)
@@ -290,3 +350,60 @@ class FullSync(unittest.IsolatedAsyncioTestCase):
         await self.sync()
         self.assertEqual(self.s.pending_lots(), 0)
         self.assertEqual(self.market.writes, [("sleep", "123", False), ("sleep", "123", True)])
+
+    async def test_visibility_mode_survives_restart_and_preserves_manual_lot(self):
+        self.s.pset("sleep_showcase", True)
+        self.s.set("sleep_override", {"baseline": False, "active": True})
+        self.market.listed = False
+        await self.sync(check=True)
+        self.assertFalse(self.market.writes)
+        await self.sync()
+        self.assertEqual(lots.visibility_state(self.s), "disabled")
+        self.s = Store(self.s.path, self.s.key)
+        self.bot = Bot(AsyncMock(), self.s, [11])
+        await self.sync()
+        self.s.set("sleep_override", None)
+        await self.sync()
+        self.assertEqual(self.s.pending_lots(), 0)
+        self.assertFalse(self.market.listed)
+        self.assertEqual(self.market.writes, [("visibility", "1"), ("visibility", "0")])
+
+    async def test_pre_hidden_storefront_never_restored(self):
+        self.s.pset("sleep_showcase", True)
+        self.s.set("sleep_override", {"baseline": False, "active": True})
+        self.market.hidden = True
+        await self.sync()
+        await self.sync()
+        self.assertEqual(lots.visibility_state(self.s), "manual")
+        self.s.set("sleep_override", None)
+        await self.sync()
+        self.assertTrue(self.market.hidden)
+        self.assertFalse(self.market.writes)
+        self.assertFalse(self.s.pending_lots())
+
+    async def test_manual_visibility_change_stops_automatic_writes(self):
+        self.s.pset("sleep_showcase", True)
+        self.s.set("sleep_override", {"baseline": False, "active": True})
+        await self.sync()
+        self.market.hidden = False
+        await self.sync()
+        self.market.hidden = True
+        self.s.set("sleep_override", None)
+        await self.sync()
+        self.assertTrue(self.market.hidden)
+        self.assertEqual(self.market.writes, [("visibility", "1")])
+
+    async def test_visibility_requires_seller_and_readback(self):
+        self.s.pset("sleep_showcase", True)
+        self.s.set("sleep_override", {"baseline": False, "active": True})
+        self.market.sales_access = False
+        await self.sync()
+        self.assertFalse(self.market.writes)
+        self.market.sales_access = True
+        self.market.visibility_error = True
+        await self.sync()
+        self.assertEqual(lots.visibility_state(self.s), "unknown")
+        self.s.set("sleep_override", None)
+        await self.sync()
+        self.assertEqual(self.market.writes, [("visibility", "1")])
+        self.assertEqual(self.s.pending_lots(), 1)

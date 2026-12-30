@@ -22,6 +22,7 @@ class Bot(Dialogs):
     def __init__(self, api, store, admins):
         self.api, self.store, self.admins = api, store, set(admins)
         self.primary = next(iter(admins))
+        self.sleep_parent = {}
         self.pages = {}
         self.dialogs = {}
         self.history = {}
@@ -56,6 +57,7 @@ class Bot(Dialogs):
                 "schedule": s.get("schedule"),
                 "sleep": plugins.current_sleep(s),
                 "notices": s.notice_preferences(uid),
+                "notice_status": s.notice_status(uid) if page == "notices" else [],
                 "update": s.get("update"),
                 "notice_count": s.notice_count(),
                 "chat_input": os.getenv("PILOT_KEY_CHAT", "1") == "1",
@@ -79,10 +81,14 @@ class Bot(Dialogs):
                 opts["history_plugin"] = plugin
                 opts["history"] = s.history(plugin, pu.PAGE_SIZE + 1, opts["offset"])
                 opts["tickets"] = (
-                    {r["subject"]: s.pget("ticket:" + r["subject"], "открыто") for r in opts["history"]}
+                    {r["subject"]: s.pget("ticket:" + r["subject"], "open") for r in opts["history"]}
                     if plugin == "support"
                     else {}
                 )
+                if plugin == "support":
+                    opts["ticket_times"] = {
+                        r["subject"]: s.pget("ticket_checked:" + r["subject"]) for r in opts["history"]
+                    }
             if page == "update":
                 current = update_check.read_status()
                 opts["managed"] = update_check.directory() is not None and not self.maintenance_busy()
@@ -151,7 +157,9 @@ class Bot(Dialogs):
                     await self.show(uid, "Используйте кнопки текущего меню.")
                     return
                 elif text in {ui.BACK, ui.CANCEL}:
-                    if page == "listed":
+                    if page == "sleep":
+                        self.pages[uid] = self.sleep_parent.get(uid, "settings")
+                    elif page == "listed":
                         self.pages[uid], self.offsets[uid] = self.lot_parents.pop(uid, ("plugins", 0))
                     else:
                         self.pages[uid] = (
@@ -162,6 +170,8 @@ class Bot(Dialogs):
                     await self.reconcile(uid, kind)
                     return
                 elif text in ui.LINKS:
+                    if text == ui.SLEEP:
+                        self.sleep_parent[uid] = page
                     self.pages[uid] = ui.LINKS[text]
                 elif page == "home" and text == ui.REFRESH:
                     await self.show(uid, await self.refresh_account(manual=True))
@@ -208,7 +218,17 @@ class Bot(Dialogs):
                 )
                 return
         elif page == "notices":
-            if text in {cfg.ALL_ON, cfg.ALL_OFF}:
+            if text == cfg.TEST_NOTICE:
+                try:
+                    receipt = await self.api.send(
+                        uid,
+                        "🔔 Проверка доставки · Telegram принимает сообщения Pilot. Новые события FunPay появятся после синхронизации.",
+                    )
+                    if not isinstance(receipt, dict) or not receipt.get("message_id"):
+                        raise TelegramError()
+                except TelegramError:
+                    raise InputError("Telegram не подтвердил доставку. Повторите позже.") from None
+            elif text in {cfg.ALL_ON, cfg.ALL_OFF}:
                 s.set_notices(uid, cfg.NOTICES, text == cfg.ALL_ON)
             else:
                 kind = next(k for k, v in cfg.NOTICES.items() if v == text)
@@ -216,11 +236,12 @@ class Bot(Dialogs):
         elif page == "sleep":
             if text == cfg.SCHEDULE:
                 self.pages[uid] = "schedule"
-            elif text in {cfg.MANAGE_LOTS, cfg.PAUSE_ONLY}:
+            elif text in {cfg.MANAGE_LOTS, cfg.PAUSE_ONLY, cfg.HIDE_SHOWCASE}:
                 with s.tx():
                     if not s.configured() or plugins.current_sleep(s) or s.pending_lots():
                         raise InputError("Подключите FunPay и дождитесь завершения сверки лотов.")
-                    s.pset("sleep_manage", text == cfg.MANAGE_LOTS)
+                    s.pset("sleep_manage", text != cfg.PAUSE_ONLY)
+                    s.pset("sleep_showcase", text == cfg.HIDE_SHOWCASE)
                     s.pset("config_epoch", s.pget("config_epoch", 0) + 1)
             elif text in {cfg.SLEEP_ON, cfg.SLEEP_OFF}:
                 msg = (
@@ -233,6 +254,8 @@ class Bot(Dialogs):
                 )
                 if not s.pget("sleep_manage", True):
                     msg = "Меняется только пауза автоподнятия. Лоты остаются на витрине."
+                elif s.pget("sleep_showcase") and permitted("sleep") and not s.pget("denied:sleep"):
+                    msg = "При синхронизации Pilot проверит видимость всех ваших предложений. Индивидуальные настройки лотов сохранятся."
                 await self.prompt(
                     uid,
                     "sleep_on" if text == cfg.SLEEP_ON else "sleep_off",
@@ -327,7 +350,11 @@ class Bot(Dialogs):
                     and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
                     and not s.pget("denied:sleep")
                 ):
-                    text += " Сверка собственных лотов при синхронизации."
+                    text += (
+                        " Сверка видимости витрины при синхронизации."
+                        if s.pget("sleep_showcase")
+                        else " Сверка собственных лотов при синхронизации."
+                    )
                 else:
                     text += " Управление лотами недоступно. Проверьте их вручную."
                 s.enqueue([("plugins", text)], self.admins)
@@ -402,6 +429,7 @@ class Bot(Dialogs):
                     key,
                     include_events=True,
                     client=client,
+                    previous=old,
                     blocked=() if check else old.get("_blocked_sources", []),
                     chat_blocked=not check and bool(old.get("_chat_blocked")),
                     lot_id=s.pget("balance_lot"),
@@ -411,6 +439,8 @@ class Bot(Dialogs):
                 if not s.observe(revision, snap, self.admins):
                     return "Подключение изменилось."
                 self.connected = True
+                if self.presence and self.presence[0] == revision:
+                    client.online_tag = self.presence[1].online_tag
                 self.presence = (revision, client) if s.enabled("online") else None
             except RateLimited as exc:
                 self.limit(exc)
@@ -480,24 +510,29 @@ class Bot(Dialogs):
                 await self.check_version()
             await asyncio.sleep(15)
 
+    async def send_notice(self):
+        event = self.store.next_notice()
+        if not event:
+            return 2
+        ident, uid, kind, text = event
+        if uid not in self.admins or kind not in cfg.NOTICES or not self.store.notice(uid, kind):
+            self.store.finish_notice(ident, False)
+            return 0
+        try:
+            result = await self.api.send(uid, cfg.NOTICES[kind] + "\n" + text)
+        except TelegramError as exc:
+            if exc.code == 401:
+                self.store.defer_notice(ident, 503, 60)
+                raise
+            self.store.defer_notice(ident, exc.code, exc.retry_after)
+            return 1
+        if isinstance(result, dict) and type(result.get("message_id")) is int and result["message_id"] > 0:
+            self.store.finish_notice(ident, True)
+        return 1
+
     async def notice_loop(self):
         while True:
-            event = self.store.claim()
-            if event:
-                uid, kind, text = event
-                if uid in self.admins and kind in cfg.NOTICES and self.store.notice(uid, kind):
-                    try:
-                        await self.api.send(uid, cfg.NOTICES[kind] + "\n" + text)
-                        self.store.count_notice()
-                    except TelegramError as exc:
-                        if exc.code == 401:
-                            raise
-                        if exc.code == 429:
-                            await asyncio.sleep(max(1, exc.retry_after))
-                            self.store.enqueue([(kind, text)], [uid])
-                await asyncio.sleep(1)
-            else:
-                await asyncio.sleep(2)
+            await asyncio.sleep(await self.send_notice())
 
     async def online_tick(self):
         s = self.store
@@ -510,6 +545,7 @@ class Bot(Dialogs):
                 return
             if (
                 s.get("blocked") == rev
+                or "runner" in snap.get("_blocked_sources", [])
                 or s.pget("denied:online")
                 or max(s.get("rate_until", 0), s.pget("online_due", 0)) > time.time()
             ):
@@ -549,12 +585,24 @@ class Bot(Dialogs):
             except (AccessDenied, SessionMissing):
                 self.presence = None
                 s.pset("denied:online", True)
-                s.enqueue([("plugins", "Вечно онлайн остановлен. Проверьте подключение FunPay.")], self.admins)
+                s.enqueue(
+                    [("plugins", "Вечный онлайн остановлен. Проверьте подключение FunPay.")], self.admins
+                )
             except PermissionError:
                 self.presence = None
             except PilotError:
                 self.presence = None
                 if s.enabled("online"):
+                    if not s.pget("online_error"):
+                        s.enqueue(
+                            [
+                                (
+                                    "plugins",
+                                    "Вечный онлайн · связь не подтверждена. Проверка повторится автоматически.",
+                                )
+                            ],
+                            self.admins,
+                        )
                     s.pset("online_error", True)
 
     async def online_loop(self):

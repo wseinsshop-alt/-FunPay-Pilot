@@ -120,6 +120,8 @@ class Store(Inventory):
                 (self.cipher.encrypt(key.encode()), json.dumps(snap, ensure_ascii=False)),
             )
             self.set("last_account", new)
+            self.pset("online_last", None)
+            self.pset("online_error", False)
             c.execute("DELETE FROM preferences WHERE owner=0 AND k LIKE ?", (f"fp:{new}:denied:%",))
             self.set("blocked", None)
             self.set("last_failure", None)
@@ -242,9 +244,25 @@ class Store(Inventory):
             for uid in set(admins):
                 if not self.notice(uid, kind):
                     continue
+                c.execute(
+                    """DELETE FROM outbox WHERE id IN (
+                    SELECT o.id FROM outbox o JOIN notice_attempts a ON a.id=o.id
+                    WHERE o.admin=? AND a.retry_at IS NULL ORDER BY o.id DESC LIMIT -1 OFFSET 20
+                )""",
+                    (uid,),
+                )
                 count = c.execute("SELECT count(*) FROM outbox WHERE admin=?", (uid,)).fetchone()[0]
                 if count < 200:
                     c.execute("INSERT INTO outbox(admin,kind,text) VALUES(?,?,?)", (uid, kind, text[:1000]))
+                elif count == 200 and self.notice(uid, "system"):
+                    c.execute(
+                        "INSERT INTO outbox(admin,kind,text) VALUES(?,?,?)",
+                        (
+                            uid,
+                            "system",
+                            "Очередь уведомлений переполнена. Проверьте последние события на FunPay.",
+                        ),
+                    )
 
     def enqueue(self, events, admins):
         with self.tx() as c:
@@ -259,6 +277,58 @@ class Store(Inventory):
                 self._enqueue(c, [(kind, text)], admins)
                 return True
             return False
+
+    def next_notice(self, *, now=None):
+        """Reserve a send. Telegram has no sendMessage idempotency key.
+
+        A crash after reservation leaves the outcome unconfirmed. Keep that
+        notification visible in the menu without sending it a second time.
+        """
+        now = int(time.time()) if now is None else now
+        with self.tx() as c:
+            row = c.execute(
+                """SELECT o.id,o.admin,o.kind,o.text FROM outbox o
+                LEFT JOIN notice_attempts a ON a.id=o.id
+                WHERE (a.id IS NULL OR a.retry_at<=?)
+                AND NOT EXISTS (
+                    SELECT 1 FROM outbox other JOIN notice_attempts w ON w.id=other.id
+                    WHERE other.admin=o.admin AND w.retry_at>?
+                ) ORDER BY o.id LIMIT 1""",
+                (now, now),
+            ).fetchone()
+            if row:
+                c.execute(
+                    """INSERT INTO notice_attempts VALUES(?,NULL,1,NULL)
+                    ON CONFLICT(id) DO UPDATE SET retry_at=NULL,attempts=attempts+1,code=NULL""",
+                    (row[0],),
+                )
+                return tuple(row)
+
+    def defer_notice(self, ident, code, seconds=0):
+        with self.tx() as c:
+            row = c.execute("SELECT attempts FROM notice_attempts WHERE id=?", (ident,)).fetchone()
+            if not row:
+                return
+            delay = None
+            if code == 429 or code and 500 <= code <= 599:
+                delay = int(time.time()) + max(seconds, min(600, 5 * 2 ** min(row[0] - 1, 7))) + 1
+            c.execute("UPDATE notice_attempts SET retry_at=?,code=? WHERE id=?", (delay, code, ident))
+
+    def notice_status(self, uid):
+        with self.tx(False) as c:
+            return [
+                dict(row)
+                for row in c.execute(
+                    """SELECT o.kind,o.text,a.code,a.retry_at FROM outbox o JOIN notice_attempts a ON a.id=o.id
+                   WHERE o.admin=? ORDER BY o.id DESC LIMIT 3""",
+                    (uid,),
+                )
+            ]
+
+    def finish_notice(self, ident, delivered):
+        with self.tx() as c:
+            if c.execute("DELETE FROM outbox WHERE id=?", (ident,)).rowcount and delivered:
+                self.count_notice()
 
     def claim(self):
         with self.tx() as c:

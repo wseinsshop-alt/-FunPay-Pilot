@@ -7,6 +7,7 @@ from html import escape
 from .dashboard import human_delta
 from .plugins import DEFAULTS, INTERVALS, PLUGINS
 from .settings import MSK
+from .support import LABELS, TICKET
 
 ENABLE, DISABLE = "🟢 Включить", "🔴 Выключить"
 INTERVAL, LIMIT, TEMPLATE = "⏱ Интервал", "🔢 Лимит повторов", "📝 Шаблон"
@@ -15,6 +16,7 @@ WAREHOUSES, ADD_DEPOT = "🏬 Склады", "➕ Создать склад"
 UPLOAD, RENAME, DELETE = "📥 Загрузить TXT", "✏️ Переименовать", "🗑 Удалить склад"
 BIND, UNBIND = "🔗 Привязать лот", "⛓ Отвязать лот"
 HISTORY, RESOLVE = "🗂 История", "🔍 Сверить выдачу"
+TICKET_CHECK = "🔄 Статус №"
 DELIVERED, RETIRE = "✅ Выдано вручную", "⛔ Списать резерв"
 PREVIOUS, NEXT = "⬅️ Ранее", "Далее ➡️"
 CHECK, STOP_ALL = "🔍 Проверить", "⏹ Выключить плагины"
@@ -46,6 +48,8 @@ def indicator(page, opts):
     if page in opts.get("active", set()):
         return "🟢 Работает"
     if opts.get("enabled", {}).get(page):
+        if page == "online" and not opts.get("reasons", {}).get(page):
+            return "🕒 Включён · ожидание ответа"
         return "🌙 На паузе" if page == "raise" and opts.get("sleep") else "🟠 На паузе"
     return "🔴 Выключен"
 
@@ -112,8 +116,12 @@ def plugin(page, opts):
         lines.append(f"Привязано лотов · {len(opts.get('bindings', {}))}")
         rows.extend([[nav(WAREHOUSES), nav(MY_LOTS)], [nav(RESOLVE)]])
     if page == "online":
+        if type(opts.get("profile_online")) is bool:
+            lines.append("Статус в профиле · " + ("онлайн" if opts["profile_online"] else "офлайн"))
         if last := opts.get("online_last"):
-            lines.append("Последняя связь · " + datetime.fromtimestamp(last, MSK).strftime("%d.%m %H:%M:%S МСК"))
+            lines.append(
+                "Последняя связь · " + datetime.fromtimestamp(last, MSK).strftime("%d.%m %H:%M:%S МСК")
+            )
         elif enabled:
             lines.append("Ожидаю первый ответ FunPay.")
         return "\n".join(lines), rows + [[nav(BACK)]]
@@ -172,6 +180,11 @@ def warehouse(opts):
     if not depots:
         lines.append("Создайте склад, загрузите товары из TXT и привяжите ID лота.")
     rows = pager(offset, len(depots) > offset + PAGE_SIZE)
+    enabled = opts.get("enabled", {}).get("delivery")
+    lines.insert(1, "Автовыдача · " + indicator("delivery", opts))
+    if reason := opts.get("reasons", {}).get("delivery"):
+        lines.insert(2, "⚠️ " + escape(reason))
+    rows.insert(0, [no(DISABLE) if enabled else yes(ENABLE), nav(CHECK)])
     rows.append([yes(ADD_DEPOT)])
     if depots:
         rows.extend([[nav(UPLOAD), nav(RENAME)], [nav(BIND), nav(UNBIND)], [nav(MY_LOTS), no(DELETE)]])
@@ -185,6 +198,7 @@ def history(opts):
     entries = opts.get("history", [])
     offset = opts.get("offset", 0)
     lines = [f"<b>{PLUGINS[plugin][0]}</b> · история"]
+    checks = []
     if not entries:
         lines.append("Операций пока нет.")
     for row in entries[:PAGE_SIZE]:
@@ -199,12 +213,20 @@ def history(opts):
         if plugin == "support" and row["ref"]:
             number = escape(row["ref"])
             state = opts.get("tickets", {}).get(row["subject"], "open")
-            state = {"open": "создано", "closed": "закрыто"}.get(state, state)
-            lines.append(f"Обращение №{number} · " + escape(state))
+            state = LABELS.get(state, "статус не подтверждён")
+            if TICKET.fullmatch(number):
+                lines.append(
+                    f'<a href="https://support.funpay.com/tickets/{number}">Обращение №{number}</a> · '
+                    + state
+                )
+                checks.append(nav(TICKET_CHECK + number))
+                if stamp := opts.get("ticket_times", {}).get(row["subject"]):
+                    lines.append("Сверено " + datetime.fromtimestamp(stamp, MSK).strftime("%d.%m %H:%M МСК"))
         if plugin == "raise" and row["ref"] and str(row["ref"]).isdigit():
             due = int(row["ref"])
             if 0 < due < 253402210800:
                 lines.append("Пауза до " + datetime.fromtimestamp(due, MSK).strftime("%d.%m %H:%M МСК"))
         if plugin == "reminder":
             lines.append(f"Попытка №{row['seq']}")
-    return "\n".join(lines), pager(offset, len(entries) > PAGE_SIZE) + [[nav(BACK)]]
+    rows = [checks[i : i + 2] for i in range(0, len(checks), 2)]
+    return "\n".join(lines), rows + pager(offset, len(entries) > PAGE_SIZE) + [[nav(BACK)]]
