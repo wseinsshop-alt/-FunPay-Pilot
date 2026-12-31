@@ -30,6 +30,7 @@ ALL_ON, ALL_OFF = "🔔 Включить всё", "🔕 Выключить вс�
 SLEEP_ON, SLEEP_OFF = "🌙 Включить сейчас", "☀️ Выключить сейчас"
 MANAGE_LOTS, PAUSE_ONLY = "📦 Приостанавливать лоты", "⏸ Только пауза поднятия"
 HIDE_SHOWCASE = "🌙 Скрывать витрину"
+SLEEP_STATUS = "🔄 Статус режима"
 SCHEDULE = "🕒 Расписание"
 EDIT_SCHEDULE = "✏️ Настроить расписание"
 SCHEDULE_ON, SCHEDULE_OFF = "🟢 Включить расписание", "🔴 Выключить расписание"
@@ -102,7 +103,7 @@ def manual_override(schedule, active, now=None):
 
 
 def order_state(order):
-    if order.get("status") in {"disputed", "partial"}:
+    if order.get("status") in {"disputed", "partial", "unpaid"}:
         return order["status"]
     counts = order_counts([order])
     return next((k for k in ("active", "completed", "cancelled") if counts[k]), "unknown")

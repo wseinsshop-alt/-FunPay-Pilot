@@ -40,10 +40,12 @@ def fetch(
 ):
     if not allowed():
         raise PermissionError("Чтение аккаунта не разрешено.")
-    client = client or FunPayClient(normalize(key), "FunPay-Pilot")
+    client = client or FunPayClient(normalize(key))
     profile = client.profile()
     if type(profile.get("id")) is not int or profile["id"] <= 0 or not profile.get("username"):
         raise PilotError("Профиль не подтверждён.")
+    if previous and previous.get("id") and previous["id"] != profile["id"]:
+        raise AccessDenied("Профиль изменился.")
     snap = {"id": profile["id"], "account": profile["username"], "observed_at": int(time.time())}
     previous = previous if previous and previous.get("id") == snap["id"] else {}
     if type(getattr(client, "is_seller", None)) is bool:
@@ -98,6 +100,7 @@ def fetch(
         )
     result = read("orders", client.orders)
     known = isinstance(result, list) and (bool(result) or getattr(client, "orders_confirmed", False) is True)
+    feed.finish_sales_sync(snap, known)
     dedup = {}
     if known:
         for row in result:
@@ -193,6 +196,19 @@ def fetch(
             snap["rating"] = rating
         if isinstance(getattr(client, "listed", None), dict):
             snap["_lots"] = client.listed
+            if client.listed:
+                # The catalog describes public sections, never ownership or visibility.
+                sections = set(client.listed.values())
+                names = previous.get("_section_names", {})
+                checked = previous.get("_catalog_checked", 0)
+                if 0 <= snap["observed_at"] - checked < 86400:
+                    snap["_catalog_checked"] = checked
+                elif "catalog" not in disabled:
+                    current = read("catalog", lambda: client.catalog(sections))
+                    if isinstance(current, dict):
+                        names = current
+                        snap["_catalog_checked"] = snap["observed_at"]
+                snap["_section_names"] = {k: v for k, v in names.items() if k in sections}
         if type(getattr(client, "online", None)) is bool:
             snap["_online"] = client.online
         if type(getattr(client, "review_count", None)) is int:

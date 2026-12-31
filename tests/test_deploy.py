@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -14,12 +15,34 @@ from unittest.mock import mock_open, patch
 from cryptography.fernet import Fernet, InvalidToken
 
 from deploy import manager as m
-from pilot import backup, update_check
+from pilot import backup, branding, update_check
 from pilot.errors import InputError
 from pilot.store import Store
 
 SRC = Path(__file__).resolve().parents[1]
 SECRET = "fixture" * 5
+
+
+class AvatarPackage(unittest.TestCase):
+    def test_bundled_avatar_survives_staging_and_rejects_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dest = Path(tmp) / "staged"
+            m.copy_source(SRC, src)
+            assets = src / "assets"
+            assets.mkdir(exist_ok=True)
+            image = assets / "pilot.jpg"
+            data = b"fixture"
+            image.write_bytes(data)
+            with self.assertRaises(m.Failure):
+                m.copy_source(src, Path(tmp) / "invalid")
+            with patch.object(m, "BUNDLED_AVATAR", hashlib.sha256(data).hexdigest()):
+                m.copy_source(src, dest)
+            self.assertEqual((dest / "assets/avatar.jpg").read_bytes(), data)
+            packaged = src / "assets/avatar.jpg"
+            if packaged.exists():
+                with patch.dict(os.environ, PILOT_AVATAR_FILE=str(packaged)):
+                    self.assertEqual(branding.avatar(), packaged.read_bytes())
 
 
 class Sandbox(m.Manager):
@@ -238,6 +261,22 @@ class Deployment(unittest.TestCase):
             self.assertEqual(updated["PILOT_CHAT_READ_ALLOWED"], "0")
             self.assertEqual(updated["PILOT_TOKEN"], "13:" + SECRET)
             prompt.assert_not_called()
+
+    def test_enable_sleep_preserves_unrelated_permissions_and_credentials(self):
+        config = {
+            "PILOT_ADMINS": "11,12",
+            "PILOT_TOKEN": "13:" + SECRET,
+            "PILOT_READ_ALLOWED": "0",
+            "PILOT_SLEEP_LOTS_ALLOWED": "0",
+            "PILOT_DELIVERY_ALLOWED": "0",
+            "PILOT_RAISE_ALLOWED": "1",
+            "PILOT_PROFILE_ALLOWED": "0",
+        }
+        self.m.configure(config)
+        saved = m.read_config(self.m.env)
+        updated = m.installation_config(self.m.env, enable_sleep=True)
+        self.assertEqual(updated, {**saved, "PILOT_READ_ALLOWED": "1", "PILOT_SLEEP_LOTS_ALLOWED": "1"})
+        self.assertEqual(m.read_config(self.m.env), saved)
 
     def test_install_preview_is_offline_and_unprivileged(self):
         result = subprocess.run(

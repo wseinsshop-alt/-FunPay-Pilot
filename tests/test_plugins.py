@@ -123,6 +123,31 @@ class PluginTest(unittest.TestCase):
             read.assert_called_with(self.client, "124", "9")
             self.assertEqual(self.s.pending_lots(), 0)
 
+    def test_explicit_individual_mode_skips_unsafe_lots_but_stops_on_a_rate_limit(self):
+        self.s.pset("sleep_showcase", False)
+        self.s.set("sleep_override", {"baseline": False, "active": True})
+        self.client.listed = {str(i): "7" for i in range(10, 19)}
+
+        def form(_, lot, section):
+            if lot == "10":
+                raise PilotError("no version")
+            return lots.LotForm(lot, True, (("version", "1"),), section)
+
+        with (
+            patch("pilot.lots.inspect_lot", side_effect=form) as inspect,
+            patch(
+                "pilot.lots.set_active", side_effect=lambda _, item, active: replace(item, active=active)
+            ) as change,
+        ):
+            self.engine()._run("sleep")
+            self.assertEqual(inspect.call_count, lots.LOT_BATCH_SIZE)
+            self.assertEqual(change.call_count, lots.LOT_BATCH_SIZE - 1)
+            inspect.side_effect = RateLimited("120")
+            with self.assertRaises(RateLimited):
+                self.engine()._run("sleep")
+            self.assertEqual(inspect.call_count, lots.LOT_BATCH_SIZE + 1)
+            self.assertEqual(change.call_count, lots.LOT_BATCH_SIZE - 1)
+
     def test_duration_limits_links_and_templates(self):
         self.assertEqual(plugins.parse_option("raise_interval", "2 ч"), 120)
         self.assertEqual(plugins.parse_option("support_interval", "1д"), 1440)
@@ -405,10 +430,24 @@ class PluginTest(unittest.TestCase):
         msg = {"id": 11, "author": 42, "html": '<div class="chat-msg-text">Заказ #A<br>value</div>'}
         body = {
             "response": {"success": True},
-            "objects": [{"type": "chat_node", "data": {"node": {"name": "users-9-42"}, "messages": [msg]}}],
+            "objects": [
+                {
+                    "type": "chat_node",
+                    "id": "users-9-42",
+                    "data": {"node": {"name": "users-9-42"}, "messages": [msg]},
+                }
+            ],
         }
         self.client._request.return_value = json.dumps(body)
         self.assertEqual(market.send_message(self.client, order(), "delivery", "Заказ #A\nvalue", 10), "11")
+        request = self.client._request.call_args.args[1]
+        self.assertEqual(json.loads(request["objects"])[0]["data"], {"last_message": 10})
+        self.assertEqual(json.loads(request["request"])["data"]["last_message"], 10)
+        self.client._request.return_value = json.dumps(body).replace(
+            '"id": "users-9-42"', '"id": "users-7-42"'
+        )
+        with self.assertRaises(PilotError):
+            market.send_message(self.client, order(), "delivery", "Заказ #A\nvalue", 10)
         for change in ({"author": 9}, {"id": 9}, {"html": "other"}):
             self.client._request.return_value = json.dumps(body).replace(
                 json.dumps(msg), json.dumps({**msg, **change})

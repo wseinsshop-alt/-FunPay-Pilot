@@ -153,6 +153,11 @@ class Feed(unittest.TestCase):
         self.c.page("a/+?=", [event("OLD")])
         snap = self.poll(signal("first"), chat("c1", 1))
         self.assertEqual(snap["_orders"], {})
+        self.assertEqual(snap["_runner"]["pending"], "first")
+        if self.c.orders_confirmed:
+            self.c.page("a/+?=")
+            snap = self.poll()
+            self.assertEqual(snap["_runner"]["events"], "first")
         self.assertIsNone(self.store.claim())
         return snap
 
@@ -163,8 +168,7 @@ class Feed(unittest.TestCase):
         snap = self.start()
         self.assertNotIn("private words", json.dumps(snap))
         self.assertNotIn(self.c.csrf, json.dumps(snap))
-        self.assertNotIn("data", self.c.objects[-1])
-        self.assertEqual(self.c.objects[-1]["tag"], "")
+        self.assertEqual(self.c.objects, [{"type": "chat_bookmarks", "id": 42, "tag": "c1"}])
         self.store = Store(self.store.path, self.store.key)
         unchanged = self.poll()
         self.assertEqual(unchanged["_chats"], snap["_chats"])
@@ -204,6 +208,53 @@ class Feed(unittest.TestCase):
         self.assertNotIn("OLD", snap["_orders"])
         self.assertIn("прерывалась", ui.source_report(snap))
         self.assertEqual(self.kinds(), ["system"])
+        self.c.page("after-sync", [event("DURING")])
+        self.assertEqual(self.poll()["_orders"], {"DURING": "active"})
+        self.assertIn("/api/events/get?after=now", self.c.paths)
+        self.assertEqual(self.kinds(), ["new_order"])
+
+    def test_restart_discards_event_tag_but_preserves_the_account_cursor(self):
+        self.start()
+        self.c = Seller()
+        self.c.page("b", [event("NEW")])
+        snap = self.poll(signal("second"))
+        self.assertEqual(self.c.objects[-1], {"type": "events", "id": 42, "tag": ""})
+        self.assertIn("/api/events/get?after=a%2F%2B%3F%3D", self.c.paths)
+        self.assertEqual(snap["_runner"]["events"], "second")
+        self.assertEqual(self.kinds(), ["new_order"])
+
+    def test_rejected_runner_objects_forget_tags_and_require_new_profile(self):
+        self.start()
+        first = self.poll({**signal("not-a-tag"), "data": False}, {**chat("bad", 1), "data": False})
+        self.assertTrue(first["_runner_recheck"])
+        self.assertEqual(first["_runner"], {"cursor": "a/+?="})
+        self.assertNotIn("_chats", first)
+        self.c.page("b")
+        with patch.object(self.c, "profile", wraps=self.c.profile) as profile:
+            snap = self.poll(signal("clean"), chat("c2", 7))
+            profile.assert_called_once()
+        self.assertNotIn("_runner_recheck", snap)
+        self.assertEqual([x["tag"] for x in self.c.objects], ["", ""])
+        self.assertTrue(all("data" not in o for o in self.c.objects))
+
+    def test_pagination_needs_no_runner_signal_and_ignores_unknown_events(self):
+        self.start()
+        self.c.page("b", [{"type": "future", "order": "not-an-order"}, event("P")], more=True)
+        self.poll(signal("second"))
+        self.c.page("c", [event("P", "closed")])
+        with patch.dict(os.environ, {"PILOT_CHAT_READ_ALLOWED": "0"}):
+            self.c.paths.clear()
+            snap = self.poll()
+        self.assertNotIn("/runner/", self.c.paths)
+        self.assertEqual(snap["_runner"], {"events": "second", "cursor": "c", "chats": "c1"})
+        self.assertEqual(self.kinds(), ["new_order", "closed_order"])
+
+    def test_chat_bookmarks_use_name_without_numeric_id(self):
+        obj = chat("c", 1)
+        obj["data"]["html"] = obj["data"]["html"].replace('data-id="7"', 'data-name="users-42-9"')
+        snap = self.poll(obj)
+        self.assertIn("users-42-9", snap["_chats"])
+        self.assertNotIn("private words", str(snap))
 
     def test_fast_closure_and_refund_not_deliverable(self):
         self.start()
@@ -264,6 +315,7 @@ class Feed(unittest.TestCase):
         self.poll()
         self.assertEqual(self.kinds(), [])
         self.c.rows.append({"id": "NEW", "status": "active"})
+        self.c.page("b")
         self.poll()
         self.assertEqual(self.kinds(), ["new_order"])
         self.store.observe(1, {"id": 42, "_orders": {"NEW": "unknown"}}, [7])

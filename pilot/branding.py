@@ -1,4 +1,4 @@
-"""Only the owner's original JPEG and the long public description are managed."""
+"""Manage the verified profile photo, display name and long description."""
 
 import hashlib
 import os
@@ -31,7 +31,9 @@ UPLOAD = "📷 Загрузить оригинал"
 
 def avatar(store=None):
     roots = [Path(os.environ.get("PILOT_AVATAR_FILE", "assets/avatar.jpg"))]
-    valid = {AVATAR_SHA256}
+    if "PILOT_AVATAR_FILE" not in os.environ:
+        roots.append(Path("assets/pilot.jpg"))
+    valid = {AVATAR_SHA256, "d7039be664b4647f61f7b2d49583a46196df55b2829b4e1162f22863bf0902b8"}
     if store is not None:
         roots.insert(0, store.path.parent / "avatar.jpg")
         valid.add(store.get("avatar_digest"))
@@ -114,14 +116,21 @@ async def _set_photo(api, store, image):
         raise TelegramError()
     uid = me["id"]
     before = await _photo(api, uid)
-    if before and sorted(before) == store.get(f"photo_ids:{uid}"):
+    digest = hashlib.sha256(image).hexdigest()
+    if (
+        before
+        and sorted(before) == store.get(f"photo_ids:{uid}")
+        and store.get(f"photo_digest:{uid}") == digest
+    ):
         return
     if await api.call("setMyProfilePhoto", jpeg=image) is not True:
         raise TelegramError()
     after = await _photo(api, uid)
     if not after.difference(before):
         raise TelegramError()
-    store.set(f"photo_ids:{uid}", sorted(after))
+    with store.tx():
+        store.set(f"photo_ids:{uid}", sorted(after))
+        store.set(f"photo_digest:{uid}", digest)
 
 
 async def apply(api, store, username):

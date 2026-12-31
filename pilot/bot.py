@@ -5,7 +5,7 @@ import os
 import time
 from html import escape
 
-from . import branding, connection, plugins, ui, update_check
+from . import branding, connection, lots, plugins, ui, update_check
 from . import plugin_ui as pu
 from . import settings as cfg
 from .dialogs import Dialogs
@@ -29,7 +29,8 @@ class Bot(Dialogs):
         self.offsets = {}
         self.lot_parents = {}
         self.connected = False
-        self.presence = None
+        self.market_session = None
+        self.sleep_wakeup = asyncio.Event()
         self.refresh_lock = asyncio.Lock()
         self.version_lock = asyncio.Lock()
         self.locks = {uid: asyncio.Lock() for uid in admins}
@@ -47,6 +48,12 @@ class Bot(Dialogs):
     def maintenance_busy(self):
         pending = self.store.get("maintenance_pending") or {}
         return bool(pending and time.time() - pending.get("time", 0) < 1800)
+
+    def marketplace(self, revision, key):
+        """One cookie jar per connected account. Only use under refresh_lock."""
+        if not self.market_session or self.market_session[0] != revision:
+            self.market_session = (revision, FunPayClient(key))
+        return self.market_session[1]
 
     def options(self, uid):
         page = self.pages.get(uid, "home")
@@ -236,48 +243,67 @@ class Bot(Dialogs):
         elif page == "sleep":
             if text == cfg.SCHEDULE:
                 self.pages[uid] = "schedule"
+            elif text == cfg.SLEEP_STATUS:
+                await self.show(uid, await self.check_visibility())
+                return
             elif text in {cfg.MANAGE_LOTS, cfg.PAUSE_ONLY, cfg.HIDE_SHOWCASE}:
                 with s.tx():
-                    if not s.configured() or plugins.current_sleep(s) or s.pending_lots():
+                    if (
+                        not permitted("sleep")
+                        or not s.configured()
+                        or plugins.current_sleep(s)
+                        or s.pending_lots()
+                    ):
                         raise InputError("Подключите FunPay и дождитесь завершения сверки лотов.")
                     s.pset("sleep_manage", text != cfg.PAUSE_ONLY)
                     s.pset("sleep_showcase", text == cfg.HIDE_SHOWCASE)
                     s.pset("config_epoch", s.pget("config_epoch", 0) + 1)
             elif text in {cfg.SLEEP_ON, cfg.SLEEP_OFF}:
-                msg = (
-                    "Состояние доступных лотов будет проверено при синхронизации."
-                    if permitted("sleep")
-                    and s.configured()
-                    and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
-                    and not s.pget("denied:sleep")
-                    else "Изменение лотов недоступно. Проверьте лоты вручную."
-                )
+                turn_on = text == cfg.SLEEP_ON
+                current = self.sleep_settings()
                 if not s.pget("sleep_manage", True):
                     msg = "Меняется только пауза автоподнятия. Лоты остаются на витрине."
-                elif s.pget("sleep_showcase") and permitted("sleep") and not s.pget("denied:sleep"):
-                    msg = "При синхронизации Pilot проверит видимость всех ваших предложений. Индивидуальные настройки лотов сохранятся."
+                elif problem := plugins.sleep_problem(s):
+                    msg = "⚠️ " + problem + " Проверьте лоты вручную."
+                elif lots.visibility_state(s) == "unknown":
+                    msg = "⚠️ Проверьте видимость вручную. Автоматические изменения заблокированы до сверки."
+                elif lots.use_showcase(s):
+                    msg = (
+                        "Pilot скроет все предложения сразу, сохранив настройки каждого лота."
+                        if turn_on
+                        else "Pilot откроет витрину, только если сам скрыл её при засыпании."
+                    )
+                else:
+                    msg = "Выбран режим отдельных лотов. Скрытие всей витрины отключено."
                 await self.prompt(
                     uid,
-                    "sleep_on" if text == cfg.SLEEP_ON else "sleep_off",
-                    "Подтвердите переключение спящего режима. " + msg,
+                    "sleep_on" if turn_on else "sleep_off",
+                    ("Включить спящий режим?" if turn_on else "Выйти из спящего режима?") + "\n" + msg,
+                    current,
                 )
                 return
         elif page == "schedule":
             if text == cfg.EDIT_SCHEDULE:
+                notice = "Расписание включится сразу после сохранения."
+                if lots.use_showcase(s):
+                    notice += " В часы сна Pilot скроет все предложения."
                 await self.prompt(
                     uid,
                     "schedule",
                     "<b>🕒 Расписание по МСК</b>\nВведите начало, конец и дни, например\n"
-                    "23:00 08:00 Пн,Ср,Пт\n\nТакже подойдут «будни», «выходные» или «каждый день».",
+                    "23:00 08:00 Пн,Ср,Пт\n\nТакже подойдут «будни», «выходные» или «каждый день».\n"
+                    + notice,
+                    self.sleep_settings(),
                     mode="text",
                 )
                 return
             schedule = s.get("schedule")
             if schedule:
-                schedule["enabled"] = text == cfg.SCHEDULE_ON
-                s.set("schedule", schedule)
-                s.set("sleep_override", None)
-                self.sync_sleep()
+                with s.tx():
+                    schedule["enabled"] = text == cfg.SCHEDULE_ON
+                    s.set("schedule", schedule)
+                    s.set("sleep_override", None)
+                    self.sync_sleep()
         elif page == "branding" and text == branding.UPLOAD and uid == self.primary:
             await self.prompt(
                 uid,
@@ -324,6 +350,17 @@ class Bot(Dialogs):
                 return
         await self.show(uid)
 
+    def sleep_settings(self):
+        s = self.store
+        with s.tx(False):
+            return (
+                plugins.current_sleep(s),
+                s.get("schedule"),
+                s.pget("sleep_manage", True),
+                lots.use_showcase(s),
+                plugins.sleep_problem(s),
+            )
+
     def sync_sleep(self):
         s = self.store
         with s.tx():
@@ -340,23 +377,19 @@ class Bot(Dialogs):
             if previous == active:
                 return
             s.set("sleep_state", active)
+            self.sleep_wakeup.set()
             if previous is not None or active:
                 text = "🌙 Спящий режим включён." if active else "☀️ Спящий режим выключен."
                 if not s.pget("sleep_manage", True):
                     text += " Меняется только пауза автоподнятия."
-                elif (
-                    permitted("sleep")
-                    and s.configured()
-                    and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
-                    and not s.pget("denied:sleep")
-                ):
-                    text += (
-                        " Сверка видимости витрины при синхронизации."
-                        if s.pget("sleep_showcase")
-                        else " Сверка собственных лотов при синхронизации."
-                    )
+                elif problem := plugins.sleep_problem(s):
+                    text += " " + problem + " Проверьте лоты вручную."
+                elif lots.visibility_state(s) == "unknown":
+                    text += " Проверьте витрину на FunPay. Автоматические изменения заблокированы до сверки."
+                elif lots.use_showcase(s):
+                    text += " Проверяю видимость всех предложений."
                 else:
-                    text += " Управление лотами недоступно. Проверьте их вручную."
+                    text += " Выбран режим отдельных лотов."
                 s.enqueue([("plugins", text)], self.admins)
 
     def cooldown(self, kind="poll"):
@@ -384,10 +417,15 @@ class Bot(Dialogs):
             try:
                 candidate = connection.normalize(text)
                 self.store.set("next:candidate", int(time.time()) + 30)
-                snap = await asyncio.to_thread(connection.fetch, candidate, include_events=True)
+                client = FunPayClient(candidate)
+                snap = await asyncio.to_thread(
+                    connection.fetch, candidate, include_events=True, client=client
+                )
                 if not self.store.connect(dialog.revision, candidate, snap):
                     raise InputError("Настройки изменились.")
-                self.presence = None
+                self.market_session = (dialog.revision + 1, client)
+                if plugins.current_sleep(self.store) or self.store.pending_lots():
+                    self.sleep_wakeup.set()
                 self.store.set("next:poll", int(time.time()) + POLL_INTERVAL)
                 self.connected = True
                 self.pages[uid] = "home"
@@ -407,6 +445,89 @@ class Bot(Dialogs):
             self.store.set("last_failure", kind)
         self.connected = False
 
+    def block_session(self, revision):
+        self.market_session = None
+        self.store.set("blocked", revision)
+        self.failure("key", "Подключение приостановлено. Проверьте Golden Key и разрешения.")
+
+    async def verified_client(self, revision, key, snap):
+        client = self.marketplace(revision, key)
+        profile = await asyncio.to_thread(client.profile)
+        if profile["id"] != snap.get("id"):
+            raise AccessDenied()
+        self.connected = True
+        return client
+
+    async def check_visibility(self):
+        """Only read the actual switch. No changes to the sleep journal or seller settings."""
+        s = self.store
+        if not lots.use_showcase(s) or plugins.sleep_problem(s):
+            return ""
+        previous = s.pget("visibility_check")
+        if previous and 0 <= time.time() - previous["time"] < 15:
+            return ""
+        if self.refresh_lock.locked() or self.maintenance_busy():
+            return "Проверка занята. Показаны последние данные."
+        async with self.refresh_lock:
+            if delay := self.cooldown("visibility"):
+                return f"Повторная проверка доступна через {delay} с."
+            revision, key, snap = s.read()
+            s.set("next:visibility", int(time.time()) + 15)
+            try:
+                client = await self.verified_client(revision, key, snap)
+                try:
+                    await asyncio.to_thread(lots.observe_visibility, s, client)
+                except AccessDenied as exc:
+                    if getattr(exc, "status", None) != 403:
+                        raise
+                    s.pset("denied:sleep", True)
+                    return "FunPay ограничил доступ к настройкам витрины."
+            except RateLimited as exc:
+                self.limit(exc)
+                return "Проверка отложена из-за ограничения FunPay."
+            except (AccessDenied, SessionMissing):
+                self.block_session(revision)
+                return "Проверьте доступ к настройкам FunPay."
+            except (PermissionError, ValueError, PilotError):
+                return "⚠️ Проверить видимость не удалось. Показаны последние данные."
+        return ""
+
+    async def apply_sleep(self):
+        """Reconcile a transition without polling orders or running any other plugin."""
+        async with self.refresh_lock:
+            if self.maintenance_busy() or self.cooldown("sleep"):
+                return
+            self.sleep_wakeup.clear()
+            s = self.store
+            with s.tx(False):
+                sleeping = plugins.current_sleep(s)
+                if (sleeping and not s.pget("sleep_manage", True)) or (not sleeping and not s.pending_lots()):
+                    return
+                if plugins.sleep_problem(s):
+                    return
+                revision, key, snap = s.read()
+            try:
+                client = await self.verified_client(revision, key, snap)
+                if client.is_seller is False:
+                    raise PilotError("Права продавца не подтверждены.")
+                engine = plugins.Engine(s, client, key, revision, self.admins)
+                if engine.sleep and not engine.showcase and engine.allowed("sleep"):
+                    await asyncio.to_thread(client.rating)
+                await asyncio.to_thread(engine.run, sleep_only=True)
+            except RateLimited as exc:
+                self.limit(exc)
+                self.sleep_wakeup.set()
+                s.enqueue([("plugins", "FunPay ограничил запросы. Проверка лотов отложена.")], self.admins)
+            except (AccessDenied, SessionMissing):
+                self.block_session(revision)
+            except (PermissionError, ValueError, PilotError):
+                s.once(
+                    "plugins",
+                    f"sleep-check:{int(time.time()) // 3600}",
+                    "⚠️ Не удалось проверить профиль для спящего режима. Проверьте лоты на FunPay.",
+                    self.admins,
+                )
+
     async def refresh_account(self, manual=False, check=False):
         if self.refresh_lock.locked():
             return "Обновление уже выполняется."
@@ -422,7 +543,7 @@ class Bot(Dialogs):
             if delay:
                 return f"Следующий запрос доступен через {delay} с."
             s.set("next:poll", int(time.time()) + POLL_INTERVAL)
-            client = FunPayClient(key, "FunPay-Pilot")
+            client = self.marketplace(revision, key)
             try:
                 snap = await asyncio.to_thread(
                     connection.fetch,
@@ -439,16 +560,12 @@ class Bot(Dialogs):
                 if not s.observe(revision, snap, self.admins):
                     return "Подключение изменилось."
                 self.connected = True
-                if self.presence and self.presence[0] == revision:
-                    client.online_tag = self.presence[1].online_tag
-                self.presence = (revision, client) if s.enabled("online") else None
             except RateLimited as exc:
                 self.limit(exc)
                 self.failure("system", "FunPay ограничил частоту запросов. Проверки временно отложены.")
                 return "FunPay ограничил запросы. Дождитесь снятия лимита."
             except (AccessDenied, SessionMissing):
-                s.set("blocked", revision)
-                self.failure("key", "Подключение приостановлено. Проверьте Golden Key и разрешения.")
+                self.block_session(revision)
                 return "Авторизация не подтверждена. Проверьте Golden Key."
             except (PermissionError, ValueError, PilotError):
                 self.failure(
@@ -456,9 +573,13 @@ class Bot(Dialogs):
                 )
                 return "Данные FunPay временно недоступны."
             if not check and isinstance(client.account, dict):
+                self.sleep_wakeup.clear()
                 engine = plugins.Engine(s, client, key, revision, self.admins)
                 try:
                     await asyncio.to_thread(engine.run)
+                except SessionMissing:
+                    self.block_session(revision)
+                    return "Авторизация не подтверждена. Проверьте Golden Key."
                 except RateLimited as exc:
                     self.limit(exc)
                     s.enqueue(
@@ -541,11 +662,11 @@ class Bot(Dialogs):
         async with self.refresh_lock:
             rev, configured, snap = s.snapshot()
             if not (configured and self.connected and permitted("online") and s.enabled("online")):
-                self.presence = None
                 return
             if (
                 s.get("blocked") == rev
                 or "runner" in snap.get("_blocked_sources", [])
+                or snap.get("_runner_recheck")
                 or s.pget("denied:online")
                 or max(s.get("rate_until", 0), s.pget("online_due", 0)) > time.time()
             ):
@@ -566,32 +687,29 @@ class Bot(Dialogs):
 
             s.pset("online_due", int(time.time()) + 60)
             try:
-                if not self.presence or self.presence[0] != rev:
-                    client = FunPayClient(s.read()[1], "FunPay-Pilot")
+                client = self.marketplace(rev, s.read()[1])
+                if not client.account:
                     profile = await asyncio.to_thread(client.profile)
                     if profile["id"] != snap["id"]:
                         raise AccessDenied()
-                    self.presence = (rev, client)
-                client = self.presence[1]
                 client.write_guard = allowed
                 await asyncio.to_thread(client.keep_online)
                 if allowed("online"):
                     s.pset("online_last", int(time.time()))
                     s.pset("online_error", False)
-                else:
-                    self.presence = None
             except RateLimited as exc:
                 self.limit(exc)
             except (AccessDenied, SessionMissing):
-                self.presence = None
+                self.market_session = None
                 s.pset("denied:online", True)
                 s.enqueue(
                     [("plugins", "Вечный онлайн остановлен. Проверьте подключение FunPay.")], self.admins
                 )
             except PermissionError:
-                self.presence = None
+                return
             except PilotError:
-                self.presence = None
+                client.account = None
+                client.online_tag = ""
                 if s.enabled("online"):
                     if not s.pget("online_error"):
                         s.enqueue(
@@ -611,10 +729,23 @@ class Bot(Dialogs):
             await asyncio.sleep(10)
 
     async def monitor(self):
+        self.sync_sleep()
+        if plugins.current_sleep(self.store) or self.store.pending_lots():
+            self.sleep_wakeup.set()
         while True:
             if not self.maintenance_busy():
+                if self.sleep_wakeup.is_set() and not self.cooldown("sleep"):
+                    await self.apply_sleep()
+                    continue
                 await self.refresh_account()
-            await asyncio.sleep(min(POLL_INTERVAL, max(10, self.cooldown())))
+            if self.sleep_wakeup.is_set():
+                if self.maintenance_busy() or self.cooldown("sleep"):
+                    await asyncio.sleep(10)
+                continue
+            try:
+                await asyncio.wait_for(self.sleep_wakeup.wait(), min(POLL_INTERVAL, max(10, self.cooldown())))
+            except TimeoutError:
+                pass
 
     async def poll(self, timeout=20):
         data = await self.api.call(

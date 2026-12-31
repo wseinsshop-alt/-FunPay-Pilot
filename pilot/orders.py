@@ -1,14 +1,14 @@
 """Strict projection of /api/orders/get. Neither customer messages nor secrets are retained."""
 
-import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
-from .funpay import Document, PilotError, parse_account
+from .funpay import Document, PilotError, api_envelope, parse_account
 from .inventory import valid_lot, valid_order
 
 STATES = {
+    "unpaid": "unpaid",
     "paid": "active",
     "closed": "completed",
     "refunded": "cancelled",
@@ -188,13 +188,7 @@ def read_orders(client, ids):
     raw = client._request(
         "/api/orders/get", json_body={"order_uids": ids, "include": ["users", "review", "details"]}
     )
-    try:
-        result = json.loads(raw)
-        if result["status"] != "SUCCESS" or not isinstance(result["data"], dict):
-            raise ValueError
-        data = result["data"]
-    except (KeyError, TypeError, ValueError):
-        raise PilotError("Данные заказов не подтверждены.") from None
+    data = api_envelope(raw)["data"]
     confirmed = {}
     for oid in ids:
         if oid in data:

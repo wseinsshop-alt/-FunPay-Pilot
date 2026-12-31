@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from . import lots, market, support
 from .dashboard import fill_template
 from .errors import InputError
-from .funpay import AccessDenied, PilotError, RateLimited, TemporaryError
+from .funpay import AccessDenied, PilotError, RateLimited, SessionMissing, TemporaryError
 from .inventory import valid_order
 from .orders import read_one
 from .permissions import FLAGS, permitted
@@ -175,8 +175,11 @@ def pause_reason(store, plugin, snap, connected):
         os.getenv("PILOT_CHAT_READ_ALLOWED", "1") != "1" or "chats" in snap.get("_blocked_sources", [])
     ):
         return "Чтение чата недоступно. Нельзя подтвердить получателя и результат отправки."
-    if plugin in {"delivery", "reminder", "online"} and "runner" in snap.get("_blocked_sources", []):
-        return "FunPay не разрешил доступ к сеансу. Проверьте подключение."
+    if plugin in {"delivery", "reminder", "online"}:
+        if "runner" in snap.get("_blocked_sources", []):
+            return "FunPay не разрешил доступ к сеансу. Проверьте подключение."
+        if snap.get("_runner_recheck"):
+            return "FunPay запросил повторную проверку сеанса. Дождитесь следующей синхронизации."
     if plugin == "online":
         last = store.pget("online_last")
         if store.pget("online_error") or (last and time.time() - last > 180):
@@ -184,6 +187,8 @@ def pause_reason(store, plugin, snap, connected):
     if plugin == "raise":
         if current_sleep(store):
             return "Поднятие возобновится после выхода из спящего режима."
+        if store.pending_lots():
+            return "Ожидаю восстановления или ручной сверки лотов после сна."
         if os.getenv("PILOT_PROFILE_ALLOWED", "1") != "1":
             return "Чтение профиля отключено на сервере."
         if "_lots" not in snap:
@@ -240,6 +245,25 @@ def current_sleep(store):
     return sleeping(store.get("schedule"), store.get("sleep_override"))
 
 
+def sleep_problem(store):
+    """Explain the actual restriction before an administrator confirms a change."""
+    rev, configured, snap = store.snapshot()
+    if not configured:
+        return "Подключите FunPay в разделе «Настройки → Golden Key»."
+    if not permitted("sleep"):
+        flag = FLAGS["sleep"] if permitted("read") else FLAGS["read"]
+        return f"Управление лотами отключено на сервере. Проверьте {flag} в bot.env."
+    if snap.get("_seller") is False:
+        return "FunPay не подтвердил права продавца."
+    if store.get("blocked") == rev:
+        return "Доступ приостановлен. Проверьте Golden Key."
+    if store.pget("denied:sleep"):
+        return "FunPay отклонил изменение. Проверьте доступ и повторно подключите ключ."
+    if not lots.use_showcase(store) and os.getenv("PILOT_PROFILE_ALLOWED", "1") != "1":
+        return "Чтение лотов отключено на сервере. Проверьте PILOT_PROFILE_ALLOWED."
+    return ""
+
+
 def options(store, snap, connected):
     with store.tx(False):
         settings = {name: store.pget(name, default) for name, default in DEFAULTS.items()}
@@ -267,12 +291,15 @@ def options(store, snap, connected):
             "unknown_raise": unknown,
             "unknown_sleep": unresolved(store, "sleep"),
             "listed": listed,
+            "section_names": snap.get("_section_names", {}),
             "raise_due": min(due, default=0),
             "balances": snap.get("available_balances") or {},
             "sleep_lots": store.pget("sleep_manage", True),
-            "showcase": store.pget("sleep_showcase", False),
+            "showcase": lots.use_showcase(store),
             "visibility": lots.visibility_state(store),
-            "denied_sleep": store.pget("denied:sleep", False),
+            "visibility_check": store.pget("visibility_check"),
+            "sleep_problem": sleep_problem(store),
+            "sleep_limited": store.get("rate_until", 0) > time.time(),
             "sleep_override": store.get("sleep_override"),
             "reasons": reasons,
             "active": active,
@@ -281,9 +308,7 @@ def options(store, snap, connected):
             "warehouses": store.warehouses(),
             "bindings": store.bindings(),
             "pending_lots": store.pending_lots(),
-            "lot_access": (
-                permitted("sleep") and store.configured() and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
-            ),
+            "lot_access": permitted("sleep") and store.configured(),
         }
 
 
@@ -301,7 +326,7 @@ class Engine:
         self.epoch = store.pget("config_epoch", 0)
         self.sleep = current_sleep(store)
         self.manage_lots = store.pget("sleep_manage", True)
-        self.showcase = store.pget("sleep_showcase", False)
+        self.showcase = lots.use_showcase(store)
         client.write_guard = self.allowed
 
     def now(self):
@@ -310,9 +335,11 @@ class Engine:
     def allowed(self, plugin):
         s = self.s
         with s.tx(False):
+            pending = s.get("maintenance_pending") or {}
             if (
                 not permitted(plugin)
                 or getattr(self.client, "is_seller", None) is False
+                or (pending and self.now() - pending.get("time", 0) < 1800)
                 or s.snapshot()[:2] != (self.rev, True)
                 or self.account != s.account()
                 or s.pget("config_epoch", 0) != self.epoch
@@ -325,9 +352,9 @@ class Engine:
                 return (
                     self.sleep == current_sleep(s)
                     and self.manage_lots == s.pget("sleep_manage", True)
-                    and self.showcase == s.pget("sleep_showcase", False)
+                    and self.showcase == lots.use_showcase(s)
                     and (not self.sleep or self.manage_lots)
-                    and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1"
+                    and (self.showcase or os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1")
                 )
             if plugin in ORDER_PLUGINS and os.getenv("PILOT_ORDER_DETAILS_ALLOWED", "1") != "1":
                 return False
@@ -335,7 +362,9 @@ class Engine:
                 return False
             if plugin == "raise" and os.getenv("PILOT_PROFILE_ALLOWED", "1") != "1":
                 return False
-            return s.enabled(plugin) and (plugin != "raise" or not current_sleep(s))
+            return s.enabled(plugin) and (
+                plugin != "raise" or (not current_sleep(s) and not s.pending_lots())
+            )
 
     def _daily(self, c, plugin):
         if plugin not in DAILY_LIMITS:
@@ -620,11 +649,23 @@ class Engine:
         if plugin == "raise":
             return self.raise_one()
         if plugin == "sleep":
-            if self.showcase:
-                return lots.visibility_step(self.s, self.client, self.admins, self.sleep)
-            if self.sleep and not isinstance(self.client.listed, dict):
-                raise PilotError("Список лотов не подтверждён.")
-            return lots.sleep_step(self.s, self.client, self.admins, self.sleep, self.client.listed or {})
+            if self.sleep:
+                if self.showcase:
+                    return lots.visibility_step(self.s, self.client, self.admins, True)
+                if not isinstance(self.client.listed, dict):
+                    raise PilotError("Список лотов не подтверждён.")
+                return lots.sleep_step(
+                    self.s, self.client, self.admins, True, self.client.listed, limit=lots.LOT_BATCH_SIZE
+                )
+            # On upgrade, the previous release may have paused individual lots
+            # before the new account-wide default took effect. Preserve its journal.
+            changed = lots.visibility_step(self.s, self.client, self.admins, False)
+            if self.s.pending_lots() and os.getenv("PILOT_PROFILE_ALLOWED", "1") == "1":
+                return (
+                    lots.sleep_step(self.s, self.client, self.admins, False, {}, limit=lots.LOT_BATCH_SIZE)
+                    or changed
+                )
+            return changed
         candidates = self.candidates(plugin)
         for oid in candidates:
             self.s.pset("rotation:" + plugin, self.s.pget("rotation:" + plugin, 0) + 1)
@@ -632,9 +673,12 @@ class Engine:
                 return True
         return False
 
-    def run(self):
+    def run(self, *, sleep_only=False):
         snap = self.s.snapshot()[2]
-        for plugin in ("sleep", "delivery", "review", "support", "reminder", "raise"):
+        actions = (
+            ("sleep",) if sleep_only else ("sleep", "delivery", "review", "support", "reminder", "raise")
+        )
+        for plugin in actions:
             if not self.allowed(plugin) or (
                 plugin == "sleep" and not self.sleep and not self.s.pending_lots()
             ):
@@ -645,9 +689,11 @@ class Engine:
                 continue
             try:
                 self._run(plugin)
-            except RateLimited:
+            except (RateLimited, SessionMissing):
                 raise
-            except AccessDenied:
+            except AccessDenied as exc:
+                if getattr(exc, "status", None) == 401:
+                    raise SessionMissing("Сеанс FunPay истёк.") from None
                 self.s.pset("denied:" + plugin, True)
                 self.s.enqueue(
                     [
@@ -664,7 +710,9 @@ class Engine:
                 return
             except (InputError, PilotError, TemporaryError, ValueError, OSError) as exc:
                 if plugin == "sleep":
-                    message = "Не удалось безопасно изменить лоты. Проверьте их вручную."
+                    if lots.visibility_state(self.s) == "unknown":
+                        continue  # The visibility journal already sent a specific warning.
+                    message = "⚠️ Не удалось подтвердить состояние предложений. Проверьте витрину на FunPay."
                 else:
                     message = (
                         PLUGINS[plugin][0]

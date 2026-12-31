@@ -142,16 +142,19 @@ def pager(offset, more):
 
 
 def listed_lots(opts):
-    from .ui import BACK, nav
+    from .ui import BACK, nav, visibility_text
 
     entries = sorted(opts.get("listed", {}).items(), key=lambda pair: (pair[1], pair[0]))
     offset = opts.get("offset", 0)
-    lines = [f"<b>{MY_LOTS}</b> · {len(entries)}", "Активные предложения из профиля FunPay."]
+    lines = [f"<b>{MY_LOTS}</b> · {len(entries)}", "Предложения из профиля FunPay."]
+    if opts.get("showcase") and (opts.get("sleep") or opts.get("pending_lots")):
+        lines.append(visibility_text(opts, opts.get("sleep")))
     for lot, section in entries[offset : offset + PAGE_SIZE]:
         depot = opts.get("bindings", {}).get(lot)
         label = f"склад №{depot}" if depot else "без склада"
         lines.append(f'\n<a href="https://funpay.com/lots/offer?id={lot}">#{lot}</a> · {label}')
-        lines.append(f"Раздел #{section}")
+        name = opts.get("section_names", {}).get(section)
+        lines.append(f"Раздел #{section}" + (" · " + escape(name) if name else ""))
     if not entries:
         lines.append("Пока нет подтверждённых лотов. Проверьте подключение и активность предложений.")
     rows = pager(offset, len(entries) > offset + PAGE_SIZE)

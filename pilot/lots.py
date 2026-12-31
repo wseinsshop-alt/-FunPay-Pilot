@@ -1,4 +1,4 @@
-"""Read the seller's common lots. Sleep restores only unchanged, versioned forms."""
+"""Seller visibility and optional, individually versioned lot changes."""
 
 import hashlib
 import json
@@ -6,11 +6,27 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .funpay import LOCAL_LINK, Document, PilotError, parse_account
+from .funpay import (
+    LOCAL_LINK,
+    AccessDenied,
+    Document,
+    PilotError,
+    RateLimited,
+    SessionMissing,
+    TemporaryError,
+    WriteCancelled,
+    parse_account,
+)
 from .inventory import valid_lot
 from .market import require, result
 
 SHOWCASE = "showcase"
+LOT_BATCH_SIZE = 5
+
+
+def use_showcase(store):
+    """Unconfigured accounts use the account-wide switch, including on upgrade."""
+    return store.pget("sleep_manage", True) and store.pget("sleep_showcase", True)
 
 
 def profile_lots(html, account):
@@ -45,9 +61,11 @@ def profile_lots(html, account):
 
 def seller_page(client, path):
     html = client._request(path)
-    user, _ = parse_account(html)
+    user, csrf = parse_account(html)
     if user["id"] != client.account["id"]:
         raise PilotError("Страница принадлежит другому аккаунту.")
+    if csrf:
+        client.csrf = csrf
     return Document(html).root
 
 
@@ -190,9 +208,8 @@ def visibility_state(store):
         return row[0] if row else "restored"
 
 
-def hidden(client):
-    """Read the seller's trade lock, only in the known settings layout."""
-    root = seller_page(client, "/account/settings")
+def _legacy_trade_switch(root):
+    """Compatibility with the older settings page without a named trade lock."""
     menu = root.first(cls="menu-item-trade", tag="a")
     lists = list(root.find(cls="setting-list", tag="div"))
     if not menu or not menu.first(cls="badge", tag="span") or len(lists) != 1:
@@ -200,16 +217,51 @@ def hidden(client):
     groups = list(lists[0].find(cls="setting-group", tag="div"))
     if len(groups) < 2 or not groups[-1].first(cls="btn-notice-channel", tag="button"):
         raise PilotError("Неизвестный формат настроек.")
-    switches = list(groups[-2].find(cls="megaswitch-radio", tag="li"))
+    return groups[-2]
+
+
+def hidden(client):
+    """The trade lock is scoped to the logged-in seller, not any other radio group."""
+    root = seller_page(client, "/account/settings")
+    boxes = list(root.find(cls="trade-lock-setting-box"))
+    if boxes:
+        if len(boxes) != 1 or boxes[0].attrs.get("data-user") != str(client.account["id"]):
+            raise PilotError("Не удалось подтвердить владельца витрины.")
+        controls = list(boxes[0].find(cls="megaswitch"))
+        if len(controls) != 1:
+            raise PilotError("Переключатель витрины не подтверждён.")
+        control = controls[0]
+    else:
+        control = _legacy_trade_switch(root)
+    switches = list(control.find(cls="megaswitch-radio"))
     active = [s for s in switches if s.has("active")]
     if (
         len(switches) != 2
         or {s.attrs.get("data-value") for s in switches} != {"0", "1"}
         or len(active) != 1
-        or any(s.has("disabled") or "disabled" in s.attrs for s in switches)
+        or any(
+            s.has("disabled")
+            or s.has("megaswitch-locked")
+            or s.has("megaswitch-disabled")
+            or "disabled" in s.attrs
+            or s.attrs.get("aria-disabled") == "true"
+            for s in [*boxes, control, *switches]
+        )
     ):
         raise PilotError("Показ предложений не подтверждён.")
     return active[0].attrs["data-value"] == "1"
+
+
+def observe_visibility(store, client):
+    """A read-only check never grants the right to reopen a manually hidden store."""
+    if not client.account or getattr(client, "is_seller", None) is False:
+        raise PilotError("Не подтверждены права продавца.")
+    current = hidden(client)
+    with store.tx():
+        if not store.configured() or str(client.account["id"]) != store.account():
+            raise PilotError("Аккаунт изменился.")
+        store.pset("visibility_check", {"hidden": current, "time": int(time.time())})
+    return current
 
 
 def visibility_step(store, client, admins, sleeping):
@@ -221,7 +273,7 @@ def visibility_step(store, client, admins, sleeping):
         return False
     if state not in {"restored", "disabled"} or (not sleeping and state == "restored"):
         return False
-    before = hidden(client)
+    before = observe_visibility(store, client)
     if sleeping and state == "disabled":
         if not before:
             record_lot(store, SHOWCASE, "manual")
@@ -234,6 +286,8 @@ def visibility_step(store, client, admins, sleeping):
         if sleeping:
             store.enqueue([("plugins", "Витрина уже скрыта. При выходе из сна Pilot её не откроет.")], admins)
         return False
+    if not client.csrf:
+        raise PilotError("Нет подтверждённого токена формы витрины.")
     with store.tx():
         require(client, "sleep")
         if visibility_state(store) != state:
@@ -242,30 +296,46 @@ def visibility_step(store, client, admins, sleeping):
     try:
         raw = client._request(
             "/trade/tradeLockSettings",
-            {"userId": client.account["id"], "mode": int(sleeping)},
+            {"csrf_token": client.csrf, "userId": client.account["id"], "mode": int(sleeping)},
             permission="sleep",
         )
-        if raw.strip().startswith("{"):
-            response = result(raw)
-            if response.get("error") or response.get("errors") or response.get("success") is False:
-                raise PilotError("Изменение видимости отклонено.")
-        if hidden(client) != sleeping:
+        response = result(raw)
+        if response.get("error") or response.get("errors") or response.get("success") is False:
+            raise PilotError("Изменение видимости отклонено.")
+        if observe_visibility(store, client) != sleeping:
             raise PilotError("Смена видимости не подтверждена.")
+    except WriteCancelled:
+        # The final guard rejected the operation before any request went out.
+        record_lot(store, SHOWCASE, state)
+        raise
     except Exception:
-        record_lot(store, SHOWCASE, "unknown")
+        with store.tx():
+            record_lot(store, SHOWCASE, "unknown")
+            text = (
+                "⚠️ Видимость не подтверждена. Проверьте витрину в настройках FunPay. Автоповтор заблокирован."
+            )
+            store.enqueue([("plugins", text)], admins)
         raise
     with store.tx():
         record_lot(store, SHOWCASE, "disabled" if sleeping else "restored")
-        store.enqueue([("plugins", "Витрина скрыта." if sleeping else "Показ витрины восстановлен.")], admins)
+        text = (
+            "🌙 Все предложения скрыты. Настройки лотов сохранены."
+            if sleeping
+            else "☀️ Показ витрины восстановлен."
+        )
+        store.enqueue([("plugins", text)], admins)
     return True
 
 
-def sleep_step(store, client, admins, sleeping, listed):
+def sleep_step(store, client, admins, sleeping, listed, *, limit=1):
     """Bound work per tick. The recorded set survives restarts and profile changes."""
     require(client, "sleep")
     with store.tx(False) as c:
         saved = {
-            r["lot"]: r for r in c.execute("SELECT * FROM sleep_lots WHERE account=?", (store.account(),))
+            r["lot"]: r
+            for r in c.execute(
+                "SELECT * FROM sleep_lots WHERE account=? AND lot!=?", (store.account(), SHOWCASE)
+            )
         }
     if sleeping:
         candidates = [lot for lot in listed if lot not in saved or saved[lot]["state"] == "restored"]
@@ -277,8 +347,28 @@ def sleep_step(store, client, admins, sleeping, listed):
     cursor = "sleep_cursor:" + ("pause" if sleeping else "restore")
     candidates.sort()
     last = store.pget(cursor, "")
-    todo = next((lot for lot in candidates if lot > last), candidates[0])
-    store.pset(cursor, todo)
+    start = next((i for i, lot in enumerate(candidates) if lot > last), 0)
+    changed = False
+    for todo in (candidates[start:] + candidates[:start])[:limit]:
+        require(client, "sleep")
+        store.pset(cursor, todo)
+        try:
+            changed |= _switch_lot(store, client, admins, sleeping, listed, saved, todo)
+        except (RateLimited, AccessDenied, SessionMissing, TemporaryError):
+            raise
+        except PilotError:
+            if limit == 1:
+                raise
+            store.once(
+                "plugins",
+                f"sleep-form:{todo}:{int(time.time()) // 86400}",
+                f"⚠️ Лот #{todo} не удалось проверить. Сверьте его вручную на FunPay.",
+                admins,
+            )
+    return changed
+
+
+def _switch_lot(store, client, admins, sleeping, listed, saved, todo):
     section = listed[todo] if sleeping else store.pget("sleep_section:" + todo)
     before = inspect_lot(client, todo, section)
     if sleeping and not before.active:
@@ -292,13 +382,21 @@ def sleep_step(store, client, admins, sleeping, listed):
             admins,
         )
         return True
-    require(client, "sleep")
-    with store.tx():
+    with store.tx() as c:
+        require(client, "sleep")
+        current = c.execute(
+            "SELECT * FROM sleep_lots WHERE account=? AND lot=?", (store.account(), todo)
+        ).fetchone()
+        if current != saved.get(todo):
+            return False
         if sleeping:
             store.pset("sleep_section:" + todo, section)
         record_lot(store, todo, "disabling" if sleeping else "restoring")
     try:
         after = set_active(client, before, not sleeping)
+    except WriteCancelled:
+        record_lot(store, todo, "restored" if sleeping else "disabled", before.fingerprint())
+        raise
     except Exception:
         record_lot(store, todo, "unknown")
         raise

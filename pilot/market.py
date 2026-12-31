@@ -3,7 +3,7 @@
 import json
 import re
 
-from .funpay import Document, PilotError, RateLimited
+from .funpay import Document, PilotError, RateLimited, WriteCancelled
 from .orders import read_one, timestamp
 from .permissions import permitted
 
@@ -15,7 +15,7 @@ def require(client, action):
         or not client.write_guard
         or not client.write_guard(action)
     ):
-        raise PermissionError("Нет разрешения на операцию.")
+        raise WriteCancelled("Нет разрешения на операцию.")
 
 
 def result(raw):
@@ -38,13 +38,13 @@ def _chat(client, node, *, after=0, content=None, action=None):
     obj = {
         "type": "chat_node",
         "id": node,
-        "tag": client.chat_tags.get(node, "") if isinstance(client.chat_tags, dict) else "",
-        "data": {"node": node, "last_message": after, "content": ""},
+        "tag": client.chat_tags.get(node, "") if after and isinstance(client.chat_tags, dict) else "",
+        "data": {"last_message": after},
     }
     request = (
         False
         if content is None
-        else {"action": "chat_message", "data": {"node": node, "last_message": 0, "content": content}}
+        else {"action": "chat_message", "data": {"node": node, "last_message": after, "content": content}}
     )
     data = result(
         client._request(
@@ -68,9 +68,13 @@ def _chat(client, node, *, after=0, content=None, action=None):
                     raise RateLimited(response.get("retry_after"))
                 raise ValueError
         for item in data["objects"]:
-            if item.get("type") != "chat_node" or item.get("error"):
+            if item.get("type") != "chat_node" or str(item.get("id")) != node or item.get("error"):
                 continue
             block = item["data"]
+            if block is False:
+                if isinstance(client.chat_tags, dict):
+                    client.chat_tags.pop(node, None)
+                raise PilotError("Чат заказа недоступен.")
             if (
                 block["node"]["name"] != node
                 or block["node"].get("silent")
@@ -181,12 +185,21 @@ def reply(client, order, text):
 
 def raise_group(client, game, sections):
     require(client, "raise")
-    if not sections or not all(re.fullmatch(r"[1-9]\d{0,12}", str(v)) for v in [game, *sections]):
+    if (
+        not client.csrf
+        or not sections
+        or not all(re.fullmatch(r"[1-9]\d{0,12}", str(v)) for v in [game, *sections])
+    ):
         raise PilotError("Неизвестный раздел.")
     data = result(
         client._request(
             "/lots/raise",
-            {"game_id": game, "node_id": sections[0], "node_ids[]": list(sections)},
+            {
+                "csrf_token": client.csrf,
+                "game_id": game,
+                "node_id": sections[0],
+                "node_ids[]": list(sections),
+            },
             permission="raise",
         )
     )

@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -9,7 +10,7 @@ from urllib.error import HTTPError
 from cryptography.fernet import Fernet
 
 from pilot import connection, market, support, ui
-from pilot.funpay import FunPayClient, PilotError, RateLimited
+from pilot.funpay import FunPayClient, PilotError, RateLimited, TemporaryError
 from pilot.permissions import FLAGS
 from pilot.store import Store
 
@@ -93,8 +94,6 @@ class Sources(unittest.TestCase):
             self.assertIsNone(lots.raise_target(self.client, "7", {"456": "7"}))
 
     def test_localized_session_review_count_and_lot_links(self):
-        from io import BytesIO
-
         account = json.loads(ACCOUNT)
         account["data"].update(locale="en", is_seller=True)
         del account["data"]["review_count"]
@@ -114,6 +113,7 @@ class Sources(unittest.TestCase):
             "https://funpay.com/en/runner/": '{"objects":[]}',
             "https://funpay.com/en/orders/trade": html + '<h1 class="page-header">My sales</h1>',
             "https://funpay.com/en/users/42/": profile,
+            "https://funpay.com/api/catalog/get": '{"status":"SUCCESS","data":{"games":[]}}',
         }
         with (
             patch.object(
@@ -173,6 +173,117 @@ class Sources(unittest.TestCase):
             self.assertEqual(result["balances"], {"RUB": "100.20"})
         for value, seconds in (("час назад", 3600), ("неделю назад", 604800), ("минуту назад", 60)):
             self.assertEqual(age(value), (seconds, seconds * 2))
+
+    def test_api_allows_negative_balance_but_never_turns_it_into_available_funds(self):
+        from pilot.funpay import parse_account_details
+
+        account = json.loads(ACCOUNT)
+        account["data"]["balances"]["RUB"].update(amount="-9.20", available="-1")
+        entry = parse_account_details(json.dumps(account), 42)
+        self.assertEqual(entry["balances"], {"RUB": "-9.20"})
+        self.assertNotIn("available_balances", entry)
+        self.assertIn("-9.20 ₽", ui.render("home", entry)[0])
+
+    def test_api_cookie_updates_and_identification_survive_a_profile_refresh(self):
+        from email.message import Message
+        from urllib.request import BaseHandler
+        from urllib.response import addinfourl
+
+        from pilot import __version__
+
+        seen = []
+
+        class FakeHTTPS(BaseHandler):
+            handler_order = 50
+
+            def https_open(self, req):
+                seen.append(dict((k.lower(), v) for k, v in req.header_items()))
+                headers = Message()
+                headers.add_header("Set-Cookie", f"session=number-{len(seen)}; Path=/; Secure")
+                response = addinfourl(BytesIO(ACCOUNT.encode()), headers, req.full_url, 200)
+                response.msg = "OK"
+                return response
+
+        client = FunPayClient(KEY)
+        client.opener.add_handler(FakeHTTPS())
+        with patch("pilot.funpay.time.sleep"):
+            for _ in range(3):
+                client.profile()
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len({entry["user-agent"] for entry in seen}), 1)
+        for entry in seen:
+            self.assertEqual(entry["funpay-client"], f"FunPay-Pilot/{__version__}")
+            self.assertNotIn("Pilot", entry["user-agent"])
+            self.assertIn("golden_key=" + KEY, entry["cookie"])
+        self.assertIn("session=number-1", seen[1]["cookie"])
+        self.assertIn("session=number-2", seen[2]["cookie"])
+        self.assertNotIn("session=number-1", seen[2]["cookie"])
+
+    def test_mismatched_account_stops_before_reading_other_sources(self):
+        with patch.object(self.client, "_request", return_value=ACCOUNT) as get:
+            with self.assertRaises(PilotError):
+                connection.fetch(KEY, client=self.client, include_events=True, previous={"id": 12})
+            get.assert_called_once_with("/api/account/get")
+
+    def test_api_rejects_malformed_or_non_successful_envelopes_and_paces_next_call(self):
+        responses = [
+            BytesIO(b'{"status":"UNSUPPORTED","data":{}}'),
+            BytesIO(b"<!doctype html>"),
+            BytesIO(ACCOUNT.encode()),
+            BytesIO(ACCOUNT.encode()),
+        ]
+        with (
+            patch.object(self.client.opener, "open", side_effect=responses) as network,
+            patch("pilot.funpay.time.monotonic", return_value=100),
+            patch("pilot.funpay.time.sleep") as wait,
+            patch("pilot.funpay.random.uniform", return_value=0),
+        ):
+            for _ in range(2):
+                with self.assertRaises(PilotError):
+                    self.client.profile()
+            self.client.profile()
+            self.client.profile()
+            self.assertEqual([x.args[0] for x in wait.call_args_list], [5, 10, 1])
+            self.assertEqual(network.call_count, 4)
+
+    def test_marketplace_never_retries_an_ambiguous_post_or_accepts_unscoped_visibility(self):
+        self.client.account = {"id": 42}
+        self.client.csrf = "fresh"
+        path = "/trade/tradeLockSettings"
+        form = {"userId": 42, "mode": 1, "csrf_token": "fresh"}
+        invalid = (
+            {**form, "userId": 9},
+            {**form, "mode": 2},
+            {**form, "mode": True},
+            {**form, "csrf_token": "stale"},
+            {**form, "extra": 1},
+            {"userId": 42, "mode": 1},
+        )
+        with patch.object(self.client.opener, "open", side_effect=TimeoutError()) as send:
+            for payload in invalid:
+                with self.assertRaises(PermissionError):
+                    self.client._request(path, payload, permission="sleep")
+            send.assert_not_called()
+            with self.assertRaises(TemporaryError):
+                self.client._request(path, form, permission="sleep")
+            send.assert_called_once()
+
+    def test_fresh_profile_discards_stale_capabilities_and_private_fields(self):
+        info = json.loads(ACCOUNT)
+        info["data"].update(is_seller=True, locale="uk")
+        with patch.object(self.client, "_request", side_effect=[json.dumps(info), ACCOUNT]):
+            self.client.profile()
+            self.client.listed = {"123": "1"}
+            self.client.online = True
+            self.client.orders_confirmed = True
+            self.client.review_count = 2
+            self.client.profile()
+            self.assertIsNone(self.client.listed)
+            self.assertIsNone(self.client.is_seller)
+            self.assertIsNone(self.client.online)
+            self.assertFalse(self.client.orders_confirmed)
+            self.assertIsNone(self.client.review_count)
+            self.assertEqual(self.client.locale, "")
 
     def test_account_full_read(self):
         orders = (
@@ -282,6 +393,7 @@ class Sources(unittest.TestCase):
 
     def test_raise_does_not_infer_success(self):
         self.client.account = {"id": 42}
+        self.client.csrf = "token"
         for payload in ("{}", '{"error":false}', '{"error":false,"wait":7200,"url":"/verify"}'):
             with patch.object(self.client, "_request", return_value=payload), self.assertRaises(PilotError):
                 market.raise_group(self.client, "1", ["2"])

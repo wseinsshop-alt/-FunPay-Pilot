@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -201,11 +202,35 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("raise", self.s.counters())
         self.assertNotIn(pu.CHECK_RAISE, ui.values(self.b.render(1)[1]))
 
+    async def test_sleep_prompt_rejects_another_admins_mode_change(self):
+        self.connect()
+        self.b.pages = {1: "sleep", 2: "sleep"}
+        self.assertIn("все предложения", await self.press(cfg.SLEEP_ON))
+        await self.press(cfg.PAUSE_ONLY, uid=2)
+        self.assertIn("изменились", await self.press(ui.CONFIRM))
+        self.assertFalse(self.b.options(1)["sleep"])
+        self.assertFalse(self.b.sleep_wakeup.is_set())
+        self.assertIn("пауза", await self.press(cfg.SLEEP_ON))
+        await self.press(ui.CONFIRM)
+        with patch("pilot.bot.FunPayClient") as factory:
+            await self.b.apply_sleep()
+            factory.assert_not_called()
+        self.assertTrue(self.b.options(1)["sleep"])
+
+    async def test_sleep_confirmation_stops_raises_while_a_sync_is_busy(self):
+        self.connect()
+        self.b.pages[1] = "sleep"
+        await self.press(cfg.SLEEP_ON)
+        async with self.b.refresh_lock:
+            await asyncio.wait_for(self.press(ui.CONFIRM), 2)
+        self.assertTrue(self.b.sleep_wakeup.is_set())
+        self.assertIn("не подтверждено", self.b.render(1)[0])
+
     async def test_visibility_choice_and_reconciliation(self):
         from pilot import lots
 
         self.connect()
-        for key in (ui.MENU, ui.ACCOUNT, ui.SLEEP, cfg.HIDE_SHOWCASE):
+        for key in (ui.MENU, ui.ACCOUNT, ui.SLEEP, cfg.MANAGE_LOTS, cfg.HIDE_SHOWCASE):
             await self.press(key)
         self.assertTrue(self.s.pget("sleep_showcase"))
         self.assertIn("все предложения", self.b.render(1)[0])
@@ -528,6 +553,19 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
         methods = [c.args[0] for c in self.api.call.call_args_list]
         self.assertNotIn("setMyShortDescription", methods)
         self.assertIn(b"attach://avatar", multipart_photo(sample)[0])
+
+    async def test_new_avatar_replaces_old_photo_only_once(self):
+        image = b"new JPEG"
+        me = {"id": 42, "is_bot": True}
+        old = {"photos": [[{"file_unique_id": "old"}]]}
+        new = {"photos": [[{"file_unique_id": "new"}]]}
+        self.s.set("photo_ids:42", ["old"])
+        self.s.set("photo_digest:42", hashlib.sha256(b"old JPEG").hexdigest())
+        self.api.call.side_effect = [me, old, True, new, me, new]
+        await branding._set_photo(self.api, self.s, image)
+        await branding._set_photo(self.api, self.s, image)
+        writes = [c.kwargs["jpeg"] for c in self.api.call.call_args_list if c.args[0] == "setMyProfilePhoto"]
+        self.assertEqual(writes, [image])
 
     async def test_avatar_hash_and_mismatch(self):
         file = self.root / "avatar.jpg"

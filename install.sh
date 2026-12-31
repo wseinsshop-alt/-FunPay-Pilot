@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if (( $# > 1 )) || [[ $# -eq 1 && "$1" != --enable-plugins && "$1" != --preview ]]; then
-    echo 'Использование: bash install.sh [--preview | --enable-plugins]' >&2
+if (( $# > 1 )) || [[ $# -eq 1 && "$1" != --enable-plugins && "$1" != --enable-sleep && "$1" != --preview ]]; then
+    echo 'Использование: bash install.sh [--preview | --enable-plugins | --enable-sleep]' >&2
     exit 2
 fi
 preview=false

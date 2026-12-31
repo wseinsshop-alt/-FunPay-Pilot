@@ -110,7 +110,7 @@ class Store(Inventory):
             if (
                 self.account() != new
                 and c.execute(
-                    "SELECT 1 FROM sleep_lots WHERE account=? AND state IN ('disabling','restoring','disabled')",
+                    "SELECT 1 FROM sleep_lots WHERE account=? AND state NOT IN ('restored','manual')",
                     (self.account(),),
                 ).fetchone()
             ):
@@ -120,6 +120,7 @@ class Store(Inventory):
                 (self.cipher.encrypt(key.encode()), json.dumps(snap, ensure_ascii=False)),
             )
             self.set("last_account", new)
+            self.pset("visibility_check", None)
             self.pset("online_last", None)
             self.pset("online_error", False)
             c.execute("DELETE FROM preferences WHERE owner=0 AND k LIKE ?", (f"fp:{new}:denied:%",))

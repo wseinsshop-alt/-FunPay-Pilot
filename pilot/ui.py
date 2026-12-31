@@ -111,6 +111,28 @@ def connection_success(snap):
     return "✅ Аккаунт FunPay успешно подключён!"
 
 
+def visibility_text(options, sleeping):
+    status = options.get("visibility", "restored")
+    checked = options.get("visibility_check")
+    if status == "unknown":
+        return "⚠️ Видимость не подтверждена. Проверьте витрину на FunPay и после выхода из сна нажмите «Сверить лот»."
+    if problem := options.get("sleep_problem"):
+        return "⚠️ " + problem
+    if options.get("sleep_limited") and (sleeping or status == "disabled"):
+        return "⏳ FunPay ограничил запросы. Проверка витрины отложена."
+    if status == "manual":
+        return "Видимость изменена вручную. Pilot не будет переключать витрину."
+    if status in {"disabling", "restoring"}:
+        return "⏳ Проверяю результат на FunPay."
+    if status == "disabled":
+        if checked and not checked["hidden"]:
+            return "⚠️ Витрина открыта вручную."
+        return "✅ Все предложения скрыты ботом." if sleeping else "⏳ Ожидается восстановление витрины."
+    if sleeping:
+        return "⏳ Скрытие пока не подтверждено."
+    return "После сна Pilot откроет витрину, только если сам её скрыл."
+
+
 def source_report(snap):
     """Report observed capabilities, without exposing session or order data."""
     facts = (snap.get("_facts") or {}).values()
@@ -122,6 +144,7 @@ def source_report(snap):
         ("Отзывы", "review_count" in snap or any("review" in row for row in facts)),
         ("Чаты", "_chats" in snap),
         ("Лоты", "_lots" in snap),
+        ("Каталог", bool(snap.get("_section_names"))),
         ("Баланс", bool(snap.get("balances")) or present(snap.get("balance"))),
         ("Доступно к выводу", bool(snap.get("available_balances")) or present(snap.get("available"))),
     )
@@ -215,6 +238,10 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
             + "\n├ VPS: 🟢 Активен\n└ Активные плагины: "
             + str(len(active))
         )
+        if sleep or options.get("pending_lots"):
+            system += "\n🌙 " + ("Спящий режим включён" if sleep else "Сверка после сна")
+            if options.get("showcase"):
+                system += "\n" + visibility_text(options, sleep)
         if type(snap.get("observed_at")) in (int, float):
             stamp = datetime.fromtimestamp(snap["observed_at"], ZoneInfo("Europe/Moscow")).strftime(
                 "%d.%m.%Y %H:%M:%S МСК"
@@ -287,9 +314,9 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         if not has_photo and options.get("can_upload"):
             rows.insert(0, [nav(branding.UPLOAD)])
         photo = (
-            "Оригинальный JPEG проверен."
+            "Аватарка готова к установке."
             if has_photo
-            else "Оригинальный JPEG недоступен. Текущее фото сохранится."
+            else "Файл аватарки недоступен. Текущее фото сохранится."
         )
         return (
             f"<b>{BRAND}</b>\n{photo}\n\n<b>{branding.NAME}</b>\n"
@@ -366,38 +393,40 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
             return f"<b>{cfg.SCHEDULE}</b>\n{details}\nДни указывают начало интервала.", rows + tail
         manage = options.get("sleep_lots", True)
         pending = options.get("pending_lots", 0)
-        showcase = options.get("showcase", False)
-        rows = [[no(cfg.SLEEP_OFF) if sleep else yes(cfg.SLEEP_ON)], [nav(cfg.SCHEDULE)]]
-        if not options.get("lot_access") or options.get("denied_sleep"):
-            lots = "Управление лотами недоступно. Проверьте их вручную."
+        showcase = options.get("showcase", manage)
+        rows = [
+            [no(cfg.SLEEP_OFF) if sleep else yes(cfg.SLEEP_ON)],
+            [nav(cfg.SCHEDULE), nav(cfg.SLEEP_STATUS)],
+        ]
+        if not manage:
+            lots = "Только пауза поднятия. Лоты остаются на витрине."
+        elif showcase:
+            lots = "Во сне Pilot скрывает все предложения. Настройки отдельных лотов сохраняются."
+            lots += "\n" + visibility_text(options, sleep)
+            if checked := options.get("visibility_check"):
+                stamp = datetime.fromtimestamp(checked["time"], cfg.MSK).strftime("%d.%m %H:%M")
+                view = "витрина скрыта" if checked["hidden"] else "витрина открыта"
+                lots += f"\nПоследняя проверка · {stamp} МСК · {view}."
         else:
-            lots = "Режим · пауза отдельных проверенных лотов." if manage else "Лоты остаются на витрине."
-            if showcase:
-                lots = "Режим · скрывать все предложения, сохраняя настройки лотов."
-                mode = options.get("visibility")
-                if mode == "disabled":
-                    lots += "\nВитрина скрыта ботом."
-                elif mode == "manual":
-                    lots += "\nВидимость оставлена под ручным управлением."
-                elif mode == "unknown":
-                    lots += "\n⚠️ Видимость не подтверждена. Проверьте вручную."
-                elif sleep:
-                    lots += "\nОжидается сверка витрины."
-            if not sleep and not pending:
-                current = cfg.HIDE_SHOWCASE if showcase else cfg.MANAGE_LOTS if manage else cfg.PAUSE_ONLY
-                rows.extend(
-                    [[nav(k)] for k in (cfg.HIDE_SHOWCASE, cfg.MANAGE_LOTS, cfg.PAUSE_ONLY) if k != current]
-                )
-            else:
-                lots += " Изменить режим можно после выхода из сна и сверки."
+            lots = "Выбрана приостановка отдельных лотов. Часть предложений может остаться видимой."
+            if options.get("sleep_problem"):
+                lots += "\n⚠️ " + options["sleep_problem"]
+        if options.get("lot_access") and not sleep and not pending:
+            current = cfg.HIDE_SHOWCASE if showcase else cfg.MANAGE_LOTS if manage else cfg.PAUSE_ONLY
+            rows.extend(
+                [[nav(k)] for k in (cfg.HIDE_SHOWCASE, cfg.MANAGE_LOTS, cfg.PAUSE_ONLY) if k != current]
+            )
+        elif sleep or pending:
+            lots += "\nИзменить режим можно после выхода из сна и сверки."
         if not sleep and options.get("unknown_sleep"):
             rows.append([nav(pu.CHECK_SLEEP)])
         override = options.get("sleep_override") or {}
         if override.get("until"):
             until = datetime.fromtimestamp(override["until"], cfg.MSK).strftime("%d.%m %H:%M")
             details += f"\nРучной режим до {until} МСК."
-        if not showcase:
-            lots += f"\nЛотов на паузе или на проверке · {pending}"
+        individual = pending - int(options.get("visibility", "restored") != "restored")
+        if individual > 0:
+            lots += f"\nЛотов на паузе или на проверке · {individual}"
         return (
             f"<b>{SLEEP}</b> · {sleep_status}\n{details}\n\n{lots}\n"
             "Поднятие во сне остановлено. Оплаченные заказы продолжают обрабатываться.",

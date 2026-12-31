@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-from .funpay import AccessDenied, Document, NoRedirect, PilotError, RateLimited
+from .funpay import CLIENT_ID, USER_AGENT, AccessDenied, Document, NoRedirect, PilotError, RateLimited
 from .inventory import valid_order
 from .market import require
 from .permissions import permitted
@@ -40,8 +40,9 @@ def request(opener, base, path, *, payload=None, headers=None):
         raise PilotError("Неизвестный маршрут.")
     if (path == "/tickets/create/1") != (payload is not None):
         raise PilotError("Недопустимый метод обращения.")
+    headers = {**(headers or {}), "FunPay-Client": CLIENT_ID, "User-Agent": USER_AGENT}
     try:
-        with opener.open(Request(base + path, data=payload, headers=headers or {}), timeout=15) as result:
+        with opener.open(Request(base + path, data=payload, headers=headers), timeout=15) as result:
             raw = result.read(2_000_001)
     except HTTPError as exc:
         exc.close()
@@ -91,7 +92,7 @@ def ticket_state(key, number, oid):
     """Only a stored ticket ID and a matching order in the ticket metadata are accepted."""
     if not permitted("support") or not TICKET.fullmatch(number) or not valid_order(oid):
         raise PilotError("Неизвестное обращение.")
-    raw = request(session(key), SUPPORT, "/tickets/" + number, headers={"User-Agent": "FunPay-Pilot"})
+    raw = request(session(key), SUPPORT, "/tickets/" + number)
     root = Document(raw).root
     records = [node for node in root.find() if node.attrs.get("data-ticket-id") == number]
     if len(records) != 1:
@@ -113,8 +114,7 @@ def prepare_ticket(client, key, order):
     if not valid_order(order.oid) or not order.safe_paid or str(client.account["id"]) != order.seller:
         raise PilotError("Отправка не разрешена.")
     opener = session(key)
-    headers = {"User-Agent": client.agent}
-    home = Document(request(opener, SUPPORT, "/", headers=headers)).root.first(tag="body")
+    home = Document(request(opener, SUPPORT, "/")).root.first(tag="body")
     try:
         csrf = json.loads(home.attrs["data-app-config"])["csrfToken"]
         if not isinstance(csrf, str) or not csrf:
@@ -127,7 +127,6 @@ def prepare_ticket(client, key, order):
             SUPPORT,
             "/tickets/new/1",
             headers={
-                **headers,
                 "X-CSRF-Token": csrf,
                 "Referer": SUPPORT + "/",
             },
@@ -161,7 +160,6 @@ def send_ticket(client, order, delivered, prepared, *, note=None):
     ):
         raise PilotError("Заказ не подтверждён.")
     opener, token = prepared
-    headers = {"User-Agent": client.agent}
     order_id = order.oid
     text = body(order_id, delivered, note)
     data = {
@@ -179,7 +177,6 @@ def send_ticket(client, order, delivered, prepared, *, note=None):
         "/tickets/create/1",
         payload=urlencode(data).encode(),
         headers={
-            **headers,
             "X-Requested-With": "XMLHttpRequest",
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",

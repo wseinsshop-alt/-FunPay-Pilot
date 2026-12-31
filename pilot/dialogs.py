@@ -372,9 +372,12 @@ class Dialogs:
                     if note is None:
                         return
                 elif d.action == "schedule":
-                    self.store.set("schedule", cfg.parse_schedule(text))
-                    self.store.set("sleep_override", None)
-                    self.sync_sleep()
+                    with self.store.tx():
+                        if d.value != self.sleep_settings():
+                            raise InputError("Настройки сна изменились. Откройте раздел заново.")
+                        self.store.set("schedule", cfg.parse_schedule(text))
+                        self.store.set("sleep_override", None)
+                        self.sync_sleep()
                     note = "✅ Расписание сохранено."
                 elif d.action == "option":
                     plugins.configure(self.store, d.value, text)
@@ -421,13 +424,23 @@ class Dialogs:
         await self.show(uid, note)
 
     async def confirm(self, uid, d):
+        if d.action in {"sleep_on", "sleep_off"}:
+            # Stop raises immediately. The serialized market worker observes the
+            # latest intent even if another synchronization is currently in flight.
+            s = self.store
+            with s.tx():
+                if s.snapshot()[0] != d.revision or d.value != self.sleep_settings():
+                    raise InputError("Настройки сна изменились. Откройте раздел заново.")
+                s.set("sleep_override", cfg.manual_override(s.get("schedule"), d.action == "sleep_on"))
+                self.sync_sleep()
+            return "Режим изменён."
         async with self.refresh_lock:
             s = self.store
             if s.snapshot()[0] != d.revision:
                 raise InputError("Аккаунт изменился. Начните заново.")
             if d.action == "disconnect":
                 warning = " Сверьте приостановленные лоты вручную." if s.pending_lots() else ""
-                self.presence = None
+                self.market_session = None
                 s.disconnect()
                 self.connected = False
                 return "✅ Ключ отключён." + warning
@@ -444,16 +457,12 @@ class Dialogs:
                 return "✅ Счётчики сброшены."
             if d.action == "factory_word":
                 result = await branding.restore(self.api, s)
-                self.presence = None
+                self.market_session = None
                 s.factory_reset()
                 self.connected = False
                 self.dialogs.clear()
                 self.pages.clear()
                 return "✅ Настройки сброшены. " + result
-            if d.action in {"sleep_on", "sleep_off"}:
-                s.set("sleep_override", cfg.manual_override(s.get("schedule"), d.action == "sleep_on"))
-                self.sync_sleep()
-                return "Режим изменён."
             if d.action == "enable":
                 if not self.connected:
                     raise InputError("Сначала проверьте подключение FunPay.")

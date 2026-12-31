@@ -27,6 +27,7 @@ FILES = (BOT, WATCH, WORKER)
 REPO = "https://github.com/wseinsshop-alt/-FunPay-Pilot.git"
 DB = "pilot-dev.sqlite3"
 STAMP = b"FunPay Pilot v1\n"
+BUNDLED_AVATAR = "d7039be664b4647f61f7b2d49583a46196df55b2829b4e1162f22863bf0902b8"
 AVATAR = "78e0388a1d3a1011387de763f409de0698ebfc79303911a83bd3d5161bfc26be"
 FEATURES = (
     "PILOT_READ_ALLOWED",
@@ -177,11 +178,11 @@ def validate_config(values):
     )
 
 
-def installation_config(path, enable_plugins=False):
+def installation_config(path, enable_plugins=False, *, enable_sleep=False):
     """Existing server limits survive normal upgrades. No secrets in command arguments."""
     if path.exists():
         values = read_config(path)
-        if not enable_plugins:
+        if not enable_plugins and not enable_sleep:
             print("     Сохраняем настройки из bot.env.")
             return values
     else:
@@ -195,6 +196,10 @@ def installation_config(path, enable_plugins=False):
             "PILOT_TOKEN": token.strip(),
         }
         validate_config(values)
+    if enable_sleep:
+        print("     Разрешены чтение FunPay и управление лотами во сне. Остальные разрешения сохранены.")
+        values.update(PILOT_READ_ALLOWED="1", PILOT_SLEEP_LOTS_ALLOWED="1")
+        return values
     print("     Доступ к настройкам семи плагинов разрешён. Переключатели находятся в Telegram.")
     values.update(dict.fromkeys(FEATURES, "1"))
     return values
@@ -217,12 +222,17 @@ def copy_source(src, dest):
             atomic(dest / folder / file.name, safe(file), 0o644)
     for name in ("install.sh", "uninstall.sh", "requirements.lock", "README.md"):
         atomic(dest / name, safe(src / name), 0o755 if name.endswith(".sh") else 0o644)
-    avatar = src / "assets/avatar.jpg"
+    # The 1.2 updater reserves assets/avatar.jpg for a different, pinned digest.
+    avatar = src / "assets/pilot.jpg"
+    if not avatar.is_file():
+        avatar = src / "assets/avatar.jpg"
     if avatar.is_file():
-        require(not avatar.parent.is_symlink() and hashlib.sha256(safe(avatar)).hexdigest() == AVATAR)
+        require(not avatar.parent.is_symlink())
+        image = safe(avatar)
+        require(hashlib.sha256(image).hexdigest() in {AVATAR, BUNDLED_AVATAR})
         (dest / "assets").mkdir()
         (dest / "assets").chmod(0o755)
-        atomic(dest / "assets/avatar.jpg", safe(avatar), 0o644)
+        atomic(dest / "assets/avatar.jpg", image, 0o644)
 
 
 class Manager:
@@ -443,7 +453,7 @@ class Manager:
         for avatar in avatars:
             if avatar.is_file() and not avatar.is_symlink() and avatar.stat().st_size <= 1_000_000:
                 data = safe(avatar)
-                if hashlib.sha256(data).hexdigest() == AVATAR:
+                if hashlib.sha256(data).hexdigest() in {AVATAR, BUNDLED_AVATAR}:
                     atomic(self.data / "avatar.jpg", data)
                     break
         for path in self.data.iterdir():
@@ -570,7 +580,7 @@ class Manager:
             "Мало места для новой версии и копии.",
         )
 
-    def install(self, src, *, enable_plugins=False):
+    def install(self, src, *, enable_plugins=False, enable_sleep=False):
         self.setup()
         if self.hold.exists():
             jobid = safe(self.hold).decode()
@@ -578,7 +588,7 @@ class Manager:
             self.rollback({"id": jobid})
         self.space()
         step(2)
-        config = installation_config(self.env, enable_plugins)
+        config = installation_config(self.env, enable_plugins, enable_sleep=enable_sleep)
         release = self.build(src)
         step(4)
         backup = self.activate(release, {"id": secrets.token_hex(16)}, config)
@@ -692,8 +702,12 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("Обслуживание Pilot уже выполняется.") from None
-        if sys.argv[1:] in (["install"], ["install", "--enable-plugins"]):
-            manager.install(Path(__file__).resolve().parents[1], enable_plugins=len(sys.argv) == 3)
+        if sys.argv[1:] in (["install"], ["install", "--enable-plugins"], ["install", "--enable-sleep"]):
+            manager.install(
+                Path(__file__).resolve().parents[1],
+                enable_plugins="--enable-plugins" in sys.argv[2:],
+                enable_sleep="--enable-sleep" in sys.argv[2:],
+            )
         elif sys.argv[1:] == ["request"]:
             manager.request()
         elif sys.argv[1:] == ["uninstall"]:

@@ -63,7 +63,7 @@ def observe(store, snap, *, baseline=False):
                 sequence = snap.get("_changes", {}).get(oid, ())
                 paid = "active" in sequence
                 known_before = prev is not None and prev["state"] != "unknown"
-                if state == "unknown" and known_before:
+                if known_before and (state == "unknown" or (state == "unpaid" and prev["state"] != "unpaid")):
                     # A malformed or temporarily incomplete page is not a transition.
                     continue
                 dispute = info.get("disputed")
@@ -71,10 +71,14 @@ def observe(store, snap, *, baseline=False):
                     state = "disputed"
                     dispute = True
                 review = info.get("review")
+                previously_unpaid = prev is not None and prev["state"] == "unpaid"
                 payment = (
                     not first
-                    and not known_before
-                    and (paid or (prev is None and not first_page and state == "active"))
+                    and state != "unpaid"
+                    and (not known_before or previously_unpaid)
+                    and (
+                        paid or ((prev is None or previously_unpaid) and not first_page and state == "active")
+                    )
                 )
                 fresh = payment and state == "active" and not any(s != "active" for s in sequence)
                 if prev is None:
