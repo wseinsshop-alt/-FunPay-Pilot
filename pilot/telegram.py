@@ -70,7 +70,7 @@ def multipart_photo(jpeg):
 
 def keyboard(rows, styled=True):
     def button(item):
-        text, style = item if isinstance(item, tuple) else (item, None)
+        text, style = item if isinstance(item, tuple) else (item, "primary")
         return {"text": text, **({"style": style} if styled and style else {})}
 
     return {

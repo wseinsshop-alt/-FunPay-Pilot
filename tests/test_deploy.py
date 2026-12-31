@@ -278,6 +278,18 @@ class Deployment(unittest.TestCase):
         self.assertEqual(updated, {**saved, "PILOT_READ_ALLOWED": "1", "PILOT_SLEEP_LOTS_ALLOWED": "1"})
         self.assertEqual(m.read_config(self.m.env), saved)
 
+    def test_installer_retries_only_invalid_field(self):
+        with (
+            patch("builtins.open", mock_open()),
+            patch(
+                "deploy.manager.getpass.getpass", side_effect=["bad", "14", "bad", "17:" + SECRET]
+            ) as prompt,
+        ):
+            values = m.installation_config(self.m.env)
+            self.assertEqual(values["PILOT_ADMINS"], "14")
+            self.assertEqual(values["PILOT_TOKEN"], "17:" + SECRET)
+            self.assertEqual(prompt.call_count, 4)
+
     def test_install_preview_is_offline_and_unprivileged(self):
         result = subprocess.run(
             ["bash", str(SRC / "install.sh"), "--preview"],

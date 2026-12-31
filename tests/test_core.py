@@ -13,11 +13,47 @@ from pilot.telegram import keyboard
 
 
 class Core(unittest.TestCase):
+    def test_normalize_single_cookie_only(self):
+        key = "test" * 8
+        self.assertEqual(connection.normalize(f'Golden_Key = "{key}";'), key)
+        with self.assertRaises(ValueError):
+            connection.normalize(f"golden_key={key}; another=123")
+
+    def test_rotation_reaches_late_orders_without_losing_events(self):
+        sales = [str(i) for i in range(320)]
+        seen, prev = set(), {}
+        for _ in range(8):
+            snap = {}
+            batch = connection.detail_batch({"new": 0}, {"new": ["active"]}, sales, prev, snap)
+            self.assertEqual(batch[0], "new")
+            self.assertEqual(len(set(batch)), 100)
+            seen.update(batch)
+            prev = snap
+        self.assertTrue(set(sales) <= seen)
+
+    def test_session_fallback_checks_owner(self):
+        from pilot.funpay import FunPayClient, SessionMissing
+
+        client = FunPayClient("fixture" * 4)
+        client.account = {"id": 42}
+        html = """<body data-app-data='{"userId":42,"csrf-token":"fixture"}'><a class="user-link-name">Fixture</a></body>"""
+        with patch.object(client, "_request", return_value=html):
+            client.ensure_session()
+            self.assertEqual(client.csrf, "fixture")
+            client.csrf = ""
+            client.account = {"id": 43}
+            with self.assertRaises(SessionMissing):
+                client.ensure_session()
+            self.assertFalse(client.csrf)
+
     def test_home(self):
         text, rows = ui.render("home")
         self.assertEqual(
             keyboard(rows)["keyboard"],
-            [[{"text": ui.MENU}, {"text": ui.SETTINGS}], [{"text": ui.REFRESH, "style": "primary"}]],
+            [
+                [{"text": ui.MENU, "style": "primary"}, {"text": ui.SETTINGS, "style": "primary"}],
+                [{"text": ui.REFRESH, "style": "primary"}],
+            ],
         )
         self.assertNotIn("Баланс:", text)
         self.assertNotIn("Рейтинг:", text)

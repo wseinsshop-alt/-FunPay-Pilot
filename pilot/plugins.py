@@ -106,6 +106,17 @@ def message_for(store, plugin, oid, stars=None):
     return text
 
 
+def starter_template(store, plugin):
+    if plugin == "review" and not any(store.pget(f"review:{v}") for v in range(1, 6)):
+        return "review:5", "Спасибо за покупку и высокую оценку!"
+    if plugin == "reminder" and not store.pget("reminder_template"):
+        return (
+            "reminder_template",
+            "Заказ #{order_id} выдан. Если всё в порядке, подтвердите получение на FunPay. Если нужна помощь, напишите в чат.",
+        )
+    return None
+
+
 def requirements(store, plugin, snap):
     """Only setup errors prevent opting in. Live availability is checked separately."""
     if not store.configured() or store.account() == "0":
@@ -116,9 +127,9 @@ def requirements(store, plugin, snap):
     if plugin == "payout" and not (store.pget("payout_threshold") or {}).get("amount"):
         return "Нажмите «Порог» и укажите сумму с валютой."
     if plugin == "review" and not any(store.pget(f"review:{v}") for v in range(1, 6)):
-        return "Выберите оценку от 1 до 5 и сохраните хотя бы один ответ."
+        return "Нажмите «Включить» для готового ответа на 5 ⭐ или выберите оценку."
     if plugin == "reminder" and not store.pget("reminder_template"):
-        return "Сохраните текст в разделе «Шаблон»."
+        return "Нажмите «Включить» для готового напоминания или задайте свой шаблон."
     if plugin == "delivery" and not store.bindings():
         return "Откройте «Склады», создайте склад, загрузите TXT и привяжите лот."
     return ""

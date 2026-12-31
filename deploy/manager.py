@@ -186,15 +186,25 @@ def installation_config(path, enable_plugins=False, *, enable_sleep=False):
             print("     Сохраняем настройки из bot.env.")
             return values
     else:
-        print("     Оба поля скрыты. Первым укажите владельца.")
+        print("     Ввод скрыт. Для нескольких администраторов укажите ID через запятую, первым — владельца.")
         with open("/dev/tty", "w", encoding="utf-8", buffering=1) as tty:
             require(tty.isatty(), "Нужен интерактивный терминал.")
-            admins = getpass.getpass("     Telegram ID через запятую  ›  ", stream=tty)
-            token = getpass.getpass("     Токен бота  ›  ", stream=tty)
-        values = {
-            "PILOT_ADMINS": ",".join(dict.fromkeys(v.strip() for v in admins.split(","))),
-            "PILOT_TOKEN": token.strip(),
-        }
+            values = {}
+            for field, label in (
+                ("PILOT_ADMINS", "1/2 · Ваш Telegram ID"),
+                ("PILOT_TOKEN", "2/2 · Токен от @BotFather"),
+            ):
+                while True:
+                    entry = getpass.getpass(f"     {label}  ›  ", stream=tty).strip()
+                    if field == "PILOT_ADMINS":
+                        entry = ",".join(dict.fromkeys(v.strip() for v in entry.split(",")))
+                    values[field] = entry
+                    try:
+                        validate_config({"PILOT_TOKEN": "1:pending", **values})
+                    except Failure as error:
+                        print("     " + str(error))
+                    else:
+                        break
         validate_config(values)
     if enable_sleep:
         print("     Разрешены чтение FunPay и управление лотами во сне. Остальные разрешения сохранены.")

@@ -28,11 +28,31 @@ def allowed():
 
 def normalize(key):
     key = key.strip()
-    if key.startswith("golden_key="):
-        key = key.removeprefix("golden_key=").removesuffix(";").strip()
+    match = re.fullmatch(r"(?i:golden_key)\s*=\s*([^;]+);?", key)
+    if match:
+        key = match[1].strip()
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in ("'", '"'):
+        key = key[1:-1]
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
         raise ValueError("Неверный формат ключа.")
     return key
+
+
+def detail_batch(pending, changes, sales, previous, snap):
+    """Keep space for recent events and rotate through older orders on busy accounts."""
+    queue = list(dict.fromkeys([*list(pending)[:50], *changes, *pending]))
+    if len(queue) >= 100:
+        return queue[:100]
+    rest = [oid for oid in sales if oid not in pending and oid not in changes]
+    capacity = 100 - len(queue)
+    if len(rest) <= capacity:
+        return queue + rest
+    # Keep the newest rows in every request, including when Runner is unavailable.
+    head = capacity // 2
+    tail = rest[head:]
+    start = previous.get("_detail_offset", 0) % len(tail)
+    snap["_detail_offset"] = (start + capacity - head) % len(tail)
+    return queue + rest[:head] + (tail[start:] + tail[:start])[: capacity - head]
 
 
 def fetch(
@@ -89,6 +109,8 @@ def fetch(
             if details.get(k) is not None and details[k] != "":
                 snap[k] = details[k]
     if include_events:
+        if getattr(client, "csrf", None) == "" and hasattr(client, "ensure_session"):
+            read("session", client.ensure_session)
         feed.collect(
             client,
             snap,
@@ -112,7 +134,7 @@ def fetch(
     for oid in changes:
         pending.setdefault(oid, 0)
     # Reserve room for earlier reads on a busy account. One API batch per cycle.
-    ids = list(dict.fromkeys([*list(pending)[:50], *changes, *pending, *dedup]))[:100]
+    ids = detail_batch(pending, changes, dedup, previous, snap)
     states = {}
     if include_events and ids and os.getenv("PILOT_ORDER_DETAILS_ALLOWED", "1") == "1":
         facts = read("order_details", lambda: read_orders(client, ids))
@@ -135,7 +157,8 @@ def fetch(
             candidates = sorted(oid for oid, order in facts.items() if order.check_header)
             if candidates and not {"orders", "order_page"}.intersection(disabled):
                 last = previous.get("_header_cursor", "")
-                oid = next((oid for oid in candidates if oid > last), candidates[0])
+                recent = [oid for oid in candidates if "active" in changes.get(oid, ())]
+                oid = recent[0] if recent else next((oid for oid in candidates if oid > last), candidates[0])
                 snap["_header_cursor"] = oid
                 verified = read("order_page", lambda: check_order_header(client, facts[oid]))
                 if verified is not None:
@@ -213,6 +236,8 @@ def fetch(
             snap["_online"] = client.online
         if type(getattr(client, "review_count", None)) is int:
             snap.setdefault("review_count", client.review_count)
+    if isinstance(getattr(client, "csrf", None), str):
+        snap["_session_ready"] = bool(client.csrf)
     if disabled:
         snap["_blocked_sources"] = sorted(disabled)
         if "chats" in disabled:

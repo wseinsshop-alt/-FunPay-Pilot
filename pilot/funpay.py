@@ -650,6 +650,14 @@ class FunPayClient:
         self._profile_payload = payload
         return profile
 
+    def ensure_session(self):
+        if self.csrf or not self.account:
+            return
+        user, token = parse_account(self._request("/"))
+        if user["id"] != self.account["id"]:
+            raise SessionMissing("Аккаунты сайта и API не совпадают.")
+        self.csrf = token
+
     def details(self):
         if self.account is None:
             self.profile()
@@ -688,9 +696,10 @@ class FunPayClient:
         if self.account is None:
             self.profile()
         html = self._request(f"/users/{self.account['id']}/")
-        current, _ = parse_account(html)
+        current, token = parse_account(html)
         if current["id"] != self.account["id"]:
             raise ProfileError("Чужой профиль.")
+        self.csrf = token or self.csrf
         from .lots import profile_lots
 
         root = Document(html).root
@@ -727,6 +736,7 @@ class FunPayClient:
 
     def keep_online(self):
         """Read the seller's counters using the normal runner session."""
+        self.ensure_session()
         if not self.account or not self.csrf:
             raise PilotError("Сессия не подтверждена.")
         uid = self.account["id"]

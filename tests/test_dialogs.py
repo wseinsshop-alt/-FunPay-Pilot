@@ -151,6 +151,19 @@ class DialogTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Выключен", await self.press(pu.DISABLE))
         self.assertFalse(self.s.enabled("payout"))
 
+    async def test_starter_template_requires_confirmation(self):
+        self.connect()
+        for name, field in (("review", "review:5"), ("reminder", "reminder_template")):
+            self.b.pages[1] = name
+            await self.press(pu.ENABLE)
+            self.assertFalse(self.s.pget(field))
+            await self.press(ui.CANCEL)
+            self.assertFalse(self.s.enabled(name))
+            await self.press(pu.ENABLE)
+            await self.press(ui.CONFIRM)
+            self.assertTrue(self.s.pget(field))
+            self.assertTrue(self.s.enabled(name))
+
     async def test_sleep_modes_and_schedule(self):
         self.connect()
         for key in (

@@ -435,7 +435,13 @@ class Bot(Dialogs):
                 note = "FunPay ограничил частоту запросов. Прежний ключ сохранён."
             except InputError:
                 raise
-            except (ValueError, PermissionError, PilotError):
+            except (AccessDenied, SessionMissing):
+                note = (
+                    "FunPay отклонил сеанс. Проверьте вход и актуальность Golden Key. Прежний ключ сохранён."
+                )
+            except ValueError:
+                note = "Проверьте формат Golden Key. Пришлите только значение или golden_key=значение. Прежний ключ сохранён."
+            except (PermissionError, PilotError):
                 note = "Ключ или подключение не подтверждены. Прежний ключ не изменён."
         await self.show(uid, note)
 
@@ -539,10 +545,14 @@ class Bot(Dialogs):
                 return "Сначала подключите FunPay."
             if not check and s.get("blocked") == revision:
                 return "Доступ приостановлен. Проверьте Golden Key в настройках."
-            delay = self.cooldown()
+            # Diagnostics must not postpone the background run that executes plugins.
+            delay = self.cooldown("check" if check else "poll")
             if delay:
                 return f"Следующий запрос доступен через {delay} с."
-            s.set("next:poll", int(time.time()) + POLL_INTERVAL)
+            if check:
+                s.set("next:check", int(time.time()) + 30)
+            else:
+                s.set("next:poll", int(time.time()) + POLL_INTERVAL)
             client = self.marketplace(revision, key)
             try:
                 snap = await asyncio.to_thread(
@@ -732,6 +742,15 @@ class Bot(Dialogs):
         self.sync_sleep()
         if plugins.current_sleep(self.store) or self.store.pending_lots():
             self.sleep_wakeup.set()
+        elif (
+            not self.connected
+            and self.store.configured()
+            and self.cooldown()
+            and not self.cooldown("check")
+            and not self.maintenance_busy()
+            and self.store.get("blocked") != self.store.snapshot()[0]
+        ):
+            await self.refresh_account(check=True)
         while True:
             if not self.maintenance_busy():
                 if self.sleep_wakeup.is_set() and not self.cooldown("sleep"):

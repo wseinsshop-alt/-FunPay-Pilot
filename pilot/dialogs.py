@@ -121,15 +121,28 @@ class Dialogs:
                 page = "delivery"
             if text == pu.ENABLE:
                 snapshot = s.snapshot()[2]
+                starter = plugins.starter_template(s, page)
                 if reason := plugins.requirements(s, page, snapshot):
-                    raise InputError(reason)
+                    if not starter or not s.configured() or not plugins.permitted(page):
+                        raise InputError(reason)
                 if not self.connected:
-                    raise InputError("Сначала нажмите «Проверить».")
+                    revision = s.snapshot()[0]
+                    note = await self.refresh_account(manual=True, check=True)
+                    if revision != s.snapshot()[0]:
+                        raise InputError("Аккаунт изменился. Откройте плагин заново.")
+                    if note or not self.connected:
+                        raise InputError(note or "Сначала нажмите «Проверить».")
+                    snapshot = s.snapshot()[2]
                 waiting = plugins.pause_reason(s, page, snapshot, self.connected)
                 prompt = f"Включить «{plugins.PLUGINS[page][0]}»?\n{pu.DESCRIPTIONS[page]}"
                 if waiting:
                     prompt += "\n\nПлагин начнёт работу после снятия паузы. " + escape(waiting)
-                await self.prompt(uid, "enable", prompt, page)
+                if starter:
+                    label = "Ответ только на 5 ⭐" if page == "review" else "Напоминание покупателю"
+                    prompt += f"\n\n<b>{label}</b>\n{escape(starter[1])}"
+                    await self.prompt(uid, "starter", prompt, (page, starter))
+                else:
+                    await self.prompt(uid, "enable", prompt, page)
                 return
             plugins.toggle(s, page, False, s.snapshot()[2])
             await self.show(uid, "Плагин выключен. Настройки сохранены.")
@@ -463,6 +476,14 @@ class Dialogs:
                 self.dialogs.clear()
                 self.pages.clear()
                 return "✅ Настройки сброшены. " + result
+            if d.action == "starter":
+                page, starter = d.value
+                with s.tx():
+                    if not self.connected or plugins.starter_template(s, page) != starter:
+                        raise InputError("Настройки изменились. Откройте плагин заново.")
+                    plugins.configure(s, *starter)
+                    plugins.toggle(s, page, True, s.snapshot()[2])
+                return "✅ Плагин включён. Шаблон можно изменить в карточке."
             if d.action == "enable":
                 if not self.connected:
                     raise InputError("Сначала проверьте подключение FunPay.")

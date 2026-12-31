@@ -149,6 +149,10 @@ def source_report(snap):
         ("Доступно к выводу", bool(snap.get("available_balances")) or present(snap.get("available"))),
     )
     lines = ["<b>Проверка данных FunPay</b>"]
+    if snap.get("id"):
+        lines.append("├ Профиль · " + show_value(snap["id"]))
+    if "_session_ready" in snap:
+        lines.append("└ Сеанс сайта · " + ("подтверждён" if snap["_session_ready"] else "нет токена формы"))
     for symbol, available in (("✅ Получены", True), ("⚪ Не подтверждены", False)):
         names = [name for name, result in sources if bool(result) == available]
         if names:
@@ -191,9 +195,9 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
     if page == "home":
         lines = ["<b>✈️ FunPay • Pilot</b>"]
         if snap.get("account"):
-            lines.append("👤 Аккаунт: " + show_value(snap["account"]))
+            lines.append("├ 👤 Аккаунт: " + show_value(snap["account"]))
             if present(snap.get("id")):
-                lines[-1] += "\n🆔 ID: " + show_value(snap["id"])
+                lines[-1] += "\n└ 🆔 ID: " + show_value(snap["id"])
         else:
             lines.append("Для начала откройте «Настройки» → «Golden Key».")
         finance = section(
@@ -251,32 +255,47 @@ def render(page, snap=None, *, connected=False, configured=False, read_allowed=F
         return "\n\n".join(lines), [[MENU, SETTINGS], [nav(REFRESH)]]
     if page == "settings":
         return (
-            f"<b>{SETTINGS}</b>\nВерсия бота: {__version__}\nСпящий режим: {sleep_status}",
-            [[nav(GOLD), nav(BRAND)], [nav(UPDATE), nav(NOTIFY)], [nav(SLEEP), nav(RESET)], *tail],
+            f"<b>{SETTINGS} · Pilot {__version__}</b>\n\n<b>Подключение</b>\n├ FunPay · {status}\n└ Спящий режим: {sleep_status}\n\n<b>Управление</b>\n├ Golden Key · доступ к магазину\n├ Оформление · имя, описание и фото\n└ Уведомления · события для вас",
+            [[nav(GOLD), nav(BRAND)], [nav(UPDATE), nav(NOTIFY)], [nav(SLEEP), no(RESET)], *tail],
         )
     if page in {"plugins", "account", "sales"}:
         title = {"plugins": MENU, "account": ACCOUNT, "sales": SALES}[page]
         names = {p: name for p, (name, g) in PLUGINS.items() if page == "plugins" or g == page}
         text = f"<b>{title}</b>\nАктивных плагинов: {len(set(names) & active)} из {len(names)}"
-        for p, name in names.items():
-            text += f"\n{name}  ·  {pu.indicator(p, options)}"
+        for group, heading in (("account", ACCOUNT), ("sales", SALES)):
+            items = [p for p in names if PLUGINS[p][1] == group]
+            if not items:
+                continue
+            if page == "plugins":
+                text += f"\n\n<b>{heading}</b>"
+            for p in items:
+                branch = "└" if p == items[-1] else "├"
+                text += f"\n{branch} {names[p]} · {pu.indicator(p, options)}"
+        paused = [p for p in names if options.get("enabled", {}).get(p) and options.get("reasons", {}).get(p)]
+        if paused:
+            text += "\n\n<b>Что мешает работе</b>"
+            for p in paused:
+                text += f"\n└ {names[p]} · " + escape(options["reasons"][p])
         if page == "sales":
             warehouses = options.get("warehouses", [])
             text += f"\nСкладов: {len(warehouses)} · лотов: {len(options.get('bindings', {}))}"
             text += f"\nТоваров в наличии: {sum(d['available'] for d in warehouses)}"
         if page == "plugins":
-            text += "\n\nАвтовыдача находится в «Продажах». Остальные плагины — в «Аккаунте»."
+            if not configured:
+                text += "\n\n🔑 Сначала подключите Golden Key в настройках."
             actions = [nav(pu.CHECK)]
             if any(options.get("enabled", {}).values()):
                 actions.append(no(pu.STOP_ALL))
             return text, [[nav(ACCOUNT), nav(SALES)], actions, *tail]
         buttons = []
         for p, name in names.items():
-            button = yes if p in active else nav if options.get("enabled", {}).get(p) else no
-            buttons.append([button(name)])
+            button = yes if p in active else nav
+            if not buttons or len(buttons[-1]) == 2:
+                buttons.append([])
+            buttons[-1].append(button(name))
         if page == "account":
             text += f"\n{SLEEP}  ·  {sleep_status}"
-            buttons.append([yes(SLEEP) if sleep else no(SLEEP)])
+            buttons.append([yes(SLEEP) if sleep else nav(SLEEP)])
         return text, buttons + tail
     if page in PLUGINS:
         return pu.plugin(page, options)

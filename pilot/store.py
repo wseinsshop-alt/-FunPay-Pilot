@@ -120,6 +120,7 @@ class Store(Inventory):
                 (self.cipher.encrypt(key.encode()), json.dumps(snap, ensure_ascii=False)),
             )
             self.set("last_account", new)
+            self.set("next:check", 0)
             self.pset("visibility_check", None)
             self.pset("online_last", None)
             self.pset("online_error", False)

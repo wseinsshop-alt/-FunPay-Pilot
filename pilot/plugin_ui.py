@@ -60,11 +60,15 @@ def plugin(page, opts):
     cfg = {**DEFAULTS, **opts.get("config", {})}
     enabled = opts.get("enabled", {}).get(page)
     reason = opts.get("reasons", {}).get(page)
-    lines = [f"<b>{PLUGINS[page][0]}</b>", indicator(page, opts), "", DESCRIPTIONS[page]]
-    rows = [[no(DISABLE) if enabled else yes(ENABLE), nav(CHECK)]]
+    lines = [f"<b>{PLUGINS[page][0]}</b>", "└ " + indicator(page, opts), "", DESCRIPTIONS[page]]
+    rows = [[no(DISABLE) if enabled else yes(ENABLE)]]
+    if reason:
+        rows[0].append(nav(CHECK))
     if reason:
         lines.append("\n⚠️ " + escape(reason))
     lines.append("")
+    if page != "online":
+        lines.append("<b>Настройки</b>")
     if page in INTERVALS:
         lines.append(f"Интервал · {human_delta(cfg[page + '_interval'] * 60)}")
         rows.append([nav(INTERVAL)])
@@ -87,7 +91,7 @@ def plugin(page, opts):
         lines.append("Дополнение · " + escape((cfg.get("support_template") or "без дополнения")[:180]))
     if page in {"support", "reminder"}:
         rows.append([nav(TEMPLATE), nav(PREVIEW)])
-        rows.append([nav(DELIVERED)])
+        rows[-1].append(nav(DELIVERED))
     if page == "payout":
         t = cfg.get("payout_threshold") or {}
         if t.get("amount"):
@@ -114,7 +118,9 @@ def plugin(page, opts):
         depots = opts.get("warehouses", [])
         lines.append(f"Складов · {len(depots)}   Остаток · {sum(d['available'] for d in depots)}")
         lines.append(f"Привязано лотов · {len(opts.get('bindings', {}))}")
-        rows.extend([[nav(WAREHOUSES), nav(MY_LOTS)], [nav(RESOLVE)]])
+        rows.append([nav(WAREHOUSES), nav(MY_LOTS)])
+        if depots or enabled:
+            rows.append([nav(RESOLVE)])
     if page == "online":
         if type(opts.get("profile_online")) is bool:
             lines.append("Статус в профиле · " + ("онлайн" if opts["profile_online"] else "офлайн"))
@@ -125,8 +131,18 @@ def plugin(page, opts):
         elif enabled:
             lines.append("Ожидаю первый ответ FunPay.")
         return "\n".join(lines), rows + [[nav(BACK)]]
-    lines.append("Подтверждённых операций · " + str(opts.get("counters", {}).get(page, 0)))
-    rows.append([nav(HISTORY), nav(BACK)])
+    count = opts.get("counters", {}).get(page, 0)
+    if count:
+        lines.append(f"Подтверждённых операций · {count}")
+    start = lines.index("<b>Настройки</b>") + 1
+    details = [line for line in lines[start:] if line]
+    lines[start:] = [("└ " if i == len(details) - 1 else "├ ") + line for i, line in enumerate(details)]
+    if not details:
+        lines.pop()
+    rows.append(
+        ([nav(HISTORY)] if enabled or count or reason or page in {"delivery", "support", "raise"} else [])
+        + [nav(BACK)]
+    )
     return "\n".join(lines), rows
 
 

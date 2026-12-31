@@ -263,8 +263,16 @@ class FullSync(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot(AsyncMock(), self.s, [11])
 
     async def sync(self, check=False):
-        self.s.set("next:poll", 0)
+        self.s.set("next:check" if check else "next:poll", 0)
         self.assertEqual(await self.bot.refresh_account(check=check), "")
+
+    async def test_diagnostics_do_not_delay_plugin_run(self):
+        due = int(time.time()) + 85
+        self.s.set("next:poll", due)
+        await self.sync(check=True)
+        self.assertEqual(self.s.get("next:poll"), due)
+        self.assertGreater(self.bot.cooldown("check"), 0)
+        self.assertFalse(self.market.writes)
 
     async def test_online_sleep_interval_and_stop(self):
         await self.sync(check=True)
@@ -348,6 +356,7 @@ class FullSync(unittest.IsolatedAsyncioTestCase):
         ticket = next(write for write in self.market.writes if write[0] == "support")
         self.assertEqual(ticket[1], "S")
         self.assertIn("&lt;S&gt;", ticket[2])
+        self.assertIn("закрыть заказ без дополнительных уточнений", ticket[2])
         self.assertEqual(s.warehouses()[0]["delivered"], 1)
         self.assertEqual(s.history("support")[0]["ref"], "12345")
         self.assertEqual(len(self.market.writes), 5)
